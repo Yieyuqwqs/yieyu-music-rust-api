@@ -571,6 +571,52 @@ impl App {
         )
     }
 
+
+    /// 咪咕取链：官方 pc/listen 形态（公开接口事实，自有实现，与咱 Go 自有版同形态）。
+    /// track_id 形如 copyrightId|contentId；toneFlag SQ 无损/HQ 320k/PQ 128k 免费，
+    /// 按梯子逐档试、完整首链即停。海外出口 cannotCode=440001 地区拦截，北京出口验真字节。咪咕 https 在 rustls 下连不上（实测 net_err），接口走 http 同形态，链本体照常交。
+    /// 探不到总大小或占位片段不交链，报档按大小/曲长算不冒充。
+    async fn fetch_migu(&self, id: &str, requested: &str, duration: Option<i64>) -> (Option<Chain>, Vec<String>) {
+        let (copyright, content) = match id.split_once('|') {
+            Some((a, b)) => (a.trim().to_string(), b.trim().to_string()),
+            None => (id.trim().to_string(), String::new()),
+        };
+        let mut detail = vec![];
+        for q in ladder(requested) {
+            let tone = migu_tone(q);
+            if detail.iter().any(|d: &String| d.contains(&format!("tone={tone}"))) { continue; }
+            let url = format!(
+                "http://app.c.nf.migu.cn/MIGUM3.0/strategy/pc/listen/v1.0?resourceType=2&copyrightId={copyright}&contentId={content}&toneFlag={tone}"
+            );
+            let resp = self.http.get(&url)
+                .header("User-Agent", UA)
+                .header("Referer", "https://music.migu.cn/")
+                .header("appid", "h5").header("channel", "014X031")
+                .header("subchannel", "014X031").header("platform", "H5")
+                .header("ua", "Android_migu").header("version", "6.8.8")
+                .send().await;
+            let resp = match resp { Ok(r) => r, Err(e) => { detail.push(format!("migu tone={tone}:net_err {e}")); continue; } };
+            let status = resp.status().as_u16();
+            let body: serde_json::Value = resp.json().await.unwrap_or_default();
+            let data = body.get("data").cloned().unwrap_or_default();
+            let cannot = data.get("cannotCode").and_then(|v| v.as_str()).unwrap_or("");
+            let link = find_audio_url(&data);
+            if link.is_empty() {
+                detail.push(format!("migu tone={tone}:http={status} cannot={cannot} url=null"));
+                continue;
+            }
+            let size = self.probe_size(&link).await;
+            if size < 512 * 1024 {
+                detail.push(format!("migu tone={tone}:http={status} placeholder bytes={size}"));
+                continue;
+            }
+            let qual = migu_actual_quality(&link, size, duration, q);
+            detail.push(format!("migu tone={tone}:http={status} url=ok bytes={size} actual={qual}"));
+            return (Some(Chain { url: link, qual, trial: false, expi: 0, size }), detail);
+        }
+        (None, detail)
+    }
+
     async fn resolve(
         &self,
         platform: &str,
@@ -581,6 +627,11 @@ impl App {
         let mut temp: Option<Chain> = None;
         let mut detail = vec![];
         let cache_key = format!("{platform}:{id}");
+        if platform == "migu" {
+            let (got, diag) = self.fetch_migu(id, requested, duration).await;
+            detail.extend(diag);
+            return (got.filter(|c| complete(c, duration)), detail);
+        }
         if platform == "kugou" {
             // hash 本身定档，只打一次，防重复请求触发酷狗限频。
             let (got, diag) = self.fetch_kugou(id, duration).await;
@@ -650,6 +701,43 @@ pub fn kugou_actual_quality(url: &str, bitrate_kbps: i64, size: i64, duration: O
     if kbps >= 256 { "320k" } else { "128k" }
 }
 
+
+/// 咪咕档位词：SQ 无损/HQ 320k/PQ 128k，母带请求也只到 SQ，不冒充。
+pub fn migu_tone(quality: &str) -> &'static str {
+    match quality { "master" | "flac" => "SQ", "320k" => "HQ", _ => "PQ" }
+}
+
+/// 咪咕报档：flac 后缀才报无损；mp3 按大小/曲长算真实码率。
+pub fn migu_actual_quality(url: &str, size: i64, duration: Option<i64>, requested: &str) -> &'static str {
+    kuwo_actual_quality(url, size, duration, requested)
+}
+
+/// 递归找带 url 的音频直链（咪咕 data 结构多层嵌套）。
+pub fn find_audio_url(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::Object(map) => {
+            for key in ["url", "playUrl", "play_url", "auditionUrl", "sqUrl", "hqUrl", "bqUrl"] {
+                if let Some(u) = map.get(key).and_then(|x| x.as_str()) {
+                    if u.starts_with("http") { return u.to_string(); }
+                }
+            }
+            for val in map.values() {
+                let got = find_audio_url(val);
+                if !got.is_empty() { return got; }
+            }
+            String::new()
+        }
+        serde_json::Value::Array(arr) => {
+            for val in arr {
+                let got = find_audio_url(val);
+                if !got.is_empty() { return got; }
+            }
+            String::new()
+        }
+        _ => String::new(),
+    }
+}
+
 /// 完整判定：非试听且大小对得上曲长（64kbps 下限），防试听片段冒充完整。
 pub fn complete(chain: &Chain, duration: Option<i64>) -> bool {
     if chain.trial {
@@ -666,7 +754,7 @@ async fn health() -> Json<serde_json::Value> {
         "ok": true,
         "service": "yieyu-music-rust-api",
         "protocol": "yieyu/v1",
-        "platforms": ["netease", "kuwo", "kugou"],
+        "platforms": ["netease", "kuwo", "kugou", "migu"],
     }))
 }
 
@@ -685,7 +773,7 @@ async fn resolve_handler(
     if !app.allow(header_key(&headers).unwrap_or("anon")).await {
         return fail(StatusCode::TOO_MANY_REQUESTS, "YIEYU_RATE_LIMITED", "请求太频");
     }
-    if !matches!(req.platform.as_str(), "netease" | "kuwo" | "kugou") {
+    if !matches!(req.platform.as_str(), "netease" | "kuwo" | "kugou" | "migu") {
         return fail(
             StatusCode::BAD_REQUEST,
             "YIEYU_PLATFORM_UNSUPPORTED",
@@ -998,6 +1086,16 @@ mod tests {
         assert_eq!(own_quality("standard"), Some("128k"));
         assert_eq!(own_quality("master"), None);
         assert_eq!(own_quality_name("flac"), "lossless");
+    }
+
+    #[test]
+    fn migu_tone_and_url() {
+        assert_eq!(migu_tone("master"), "SQ");
+        assert_eq!(migu_tone("320k"), "HQ");
+        assert_eq!(migu_tone("128k"), "PQ");
+        let v = serde_json::json!({"a":{"playUrl":"https://x.invalid/a.mp3"}});
+        assert_eq!(find_audio_url(&v), "https://x.invalid/a.mp3");
+        assert_eq!(migu_actual_quality("https://x/a.flac", 1, None, "master"), "flac");
     }
 
     #[test]
