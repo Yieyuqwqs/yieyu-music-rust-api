@@ -13,6 +13,11 @@ jobs:
         with: { gradle-version: "8.11.1" }
       - run: gradle :app:assembleRelease --no-daemon
         working-directory: panel
+      - name: verify apk signature
+        run: |
+          APK=$(ls panel/app/build/outputs/apk/release/*.apk | head -1)
+          echo "APK=$APK $(stat -c%s $APK) bytes"
+          $ANDROID_HOME/build-tools/$(ls $ANDROID_HOME/build-tools | sort -V | tail -1)/apksigner verify --print-certs "$APK"
       - uses: actions/upload-artifact@v4
         with: { name: yieyu-panel-apk, path: panel/app/build/outputs/apk/release/*.apk }
       - name: publish ci-panel release
