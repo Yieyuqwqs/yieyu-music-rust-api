@@ -273,6 +273,9 @@ struct ResolveReq {
     track_id: String,
     quality: String,
     duration_seconds: Option<i64>,
+    /// 跨源补链线索：原平台拿不到完整链时按歌名+歌手去别家找同曲。
+    title: Option<String>,
+    artist: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -796,6 +799,102 @@ impl App {
         (None, detail)
     }
 
+    /// 跨源补链：原平台付费/QQ匿名/地区拿不到完整链时，按歌名+歌手+曲长
+    /// 去酷我/网易找同曲严格匹配（歌名歌手对上、曲长差≤15秒），拿到完整链即停。
+    async fn cross_resolve(
+        &self,
+        from: &str,
+        title: &str,
+        artist: &str,
+        requested: &str,
+        duration: Option<i64>,
+    ) -> (Option<Chain>, Vec<String>) {
+        let mut detail = vec![];
+        let query = format!("{title} {artist}");
+        for target in ["kuwo", "netease", "kugou"] {
+            if target == from { continue; }
+            let cands = match target {
+                "kuwo" => self.search_kuwo(&query).await,
+                "kugou" => self.search_kugou(&query).await,
+                _ => self.search_netease(&query).await,
+            };
+            let mut tried = 0;
+            for (id, name, singer, dur) in cands {
+                if tried >= 3 { break; }
+                if !same_song(title, artist, duration, &name, &singer, dur) { continue; }
+                tried += 1;
+                let (got, diag) = Box::pin(self.resolve(target, &id, requested, dur.or(duration))).await;
+                detail.push(format!("cross {from}->{target} id={id} {name}/{singer} dur={dur:?}"));
+                detail.extend(diag);
+                if let Some(chain) = got.filter(|c| !c.trial && complete(c, dur.or(duration))) {
+                    return (Some(chain), detail);
+                }
+            }
+            detail.push(format!("cross {from}->{target} tried={tried} no_complete"));
+        }
+        (None, detail)
+    }
+
+    async fn search_kuwo(&self, query: &str) -> Vec<(String, String, String, Option<i64>)> {
+        let url = format!(
+            "http://search.kuwo.cn/r.s?all={}&ft=music&itemset=web_2013&client=kt&pn=0&rn=10&rformat=json&encoding=utf8",
+            urlencode(query)
+        );
+        let Ok(resp) = self.http.get(&url).header("User-Agent", UA)
+            .header("Referer", "https://www.kuwo.cn/").send().await else { return vec![] };
+        let Ok(text) = resp.text().await else { return vec![] };
+        // 酷我回单引号伪 JSON，按字段顺序抽取，不引正则。
+        let names = extract_fields(&text, "'NAME':'");
+        let artists = extract_fields(&text, "'ARTIST':'");
+        let durs = extract_fields(&text, "'DURATION':'");
+        let rids = extract_fields(&text, "'MUSICRID':'");
+        rids.into_iter().enumerate().map(|(i, rid)| (
+            rid.trim_start_matches("MUSIC_").to_string(),
+            names.get(i).cloned().unwrap_or_default(),
+            artists.get(i).cloned().unwrap_or_default(),
+            durs.get(i).and_then(|d| d.parse().ok()),
+        )).collect()
+    }
+
+    async fn search_kugou(&self, query: &str) -> Vec<(String, String, String, Option<i64>)> {
+        // 酷狗搜索 https 证书域名对不上（实测），http 同形态可用。
+        let url = format!(
+            "http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword={}&page=1&pagesize=10&showtype=1",
+            urlencode(query)
+        );
+        let Ok(resp) = self.http.get(&url).header("User-Agent", UA).send().await
+            else { return vec![] };
+        let body: serde_json::Value = resp.json().await.unwrap_or_default();
+        let info = body.get("data").and_then(|d| d.get("info"))
+            .and_then(|s| s.as_array()).cloned().unwrap_or_default();
+        info.iter().map(|s| (
+            format!("{}|{}", s.get("hash").and_then(|v| v.as_str()).unwrap_or_default(),
+                s.get("album_id").map(|v| v.to_string().trim_matches('"').to_string()).unwrap_or_default()),
+            s.get("songname").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+            s.get("singername").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+            s.get("duration").and_then(|v| v.as_i64()),
+        )).collect()
+    }
+
+    async fn search_netease(&self, query: &str) -> Vec<(String, String, String, Option<i64>)> {
+        let url = format!(
+            "https://music.163.com/api/cloudsearch/pc?s={}&type=1&limit=10",
+            urlencode(query)
+        );
+        let Ok(resp) = self.http.get(&url).header("User-Agent", UA)
+            .header("Referer", "https://music.163.com/").send().await else { return vec![] };
+        let body: serde_json::Value = resp.json().await.unwrap_or_default();
+        let songs = body.get("result").and_then(|r| r.get("songs"))
+            .and_then(|s| s.as_array()).cloned().unwrap_or_default();
+        songs.iter().map(|s| (
+            s.get("id").map(|v| v.to_string()).unwrap_or_default(),
+            s.get("name").and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+            s.get("ar").and_then(|a| a.get(0)).and_then(|a| a.get("name"))
+                .and_then(|v| v.as_str()).unwrap_or_default().to_string(),
+            s.get("dt").and_then(|v| v.as_i64()).map(|ms| ms / 1000),
+        )).collect()
+    }
+
     async fn resolve(
         &self,
         platform: &str,
@@ -941,6 +1040,61 @@ pub fn find_audio_url(v: &serde_json::Value) -> String {
     }
 }
 
+pub fn urlencode(s: &str) -> String {
+    s.bytes().map(|b| match b {
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+        _ => format!("%{b:02X}"),
+    }).collect()
+}
+
+/// 从单引号伪 JSON 里按出现顺序抽字段值。
+pub fn extract_fields(text: &str, marker: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut rest = text;
+    while let Some(pos) = rest.find(marker) {
+        let tail = &rest[pos + marker.len()..];
+        match tail.find('\'') {
+            Some(end) => { out.push(tail[..end].to_string()); rest = &tail[end..]; }
+            None => break,
+        }
+    }
+    out
+}
+
+fn norm(s: &str) -> String {
+    s.replace("&nbsp;", " ").to_lowercase().chars()
+        .filter(|c| c.is_alphanumeric()).collect()
+}
+
+/// 严格同曲：歌名互含（去括号后缀）、歌手对上、曲长差≤15秒（都已知时）。
+pub fn same_song(
+    title: &str, artist: &str, duration: Option<i64>,
+    name: &str, singer: &str, dur: Option<i64>,
+) -> bool {
+    let base = |s: &str| norm(s.split(['(', '（']).next().unwrap_or(s));
+    let (t, n) = (base(title), base(name));
+    if t.is_empty() || n.is_empty() || !(t.contains(&n) || n.contains(&t)) { return false; }
+    let first_artist = artist.split(['/', '、', '&', ',']).next().unwrap_or(artist);
+    let (a, s) = (norm(first_artist), norm(singer));
+    if !a.is_empty() && !s.is_empty() && !s.contains(&a) && !a.contains(&s) { return false; }
+    match (duration, dur) {
+        (Some(d), Some(c)) if d > 0 && c > 0 => (d - c).abs() <= 15,
+        _ => true,
+    }
+}
+
+/// 失败分类：给面板日志一眼看清卡权益还是风控还是映射。
+pub fn classify(detail: &[String]) -> &'static str {
+    let j = detail.join(" ");
+    if j.contains("fee=1") || j.contains("cannot=440003") || j.contains("item=404") { "paid_rights" }
+    else if j.contains("purl=null") && j.contains("cookie=false") { "qq_anonymous" }
+    else if j.contains("err=30020") || j.contains("err=1002") { "risk_control" }
+    else if j.contains("cannot=440001") { "region" }
+    else if j.contains("placeholder") { "placeholder_only" }
+    else if j.contains("net_err") { "network" }
+    else { "no_stream" }
+}
+
 /// 完整判定：非试听且大小对得上曲长（64kbps 下限），防试听片段冒充完整。
 pub fn complete(chain: &Chain, duration: Option<i64>) -> bool {
     if chain.trial {
@@ -991,9 +1145,25 @@ async fn resolve_handler(
         );
     };
     let t0 = Instant::now();
-    let (resolved, detail) = app.resolve(&req.platform, &req.track_id, internal, req.duration_seconds).await;
+    let (mut resolved, mut detail) = app.resolve(&req.platform, &req.track_id, internal, req.duration_seconds).await;
+    // 原平台没完整链（付费/QQ匿名/风控/试听）且带了歌名歌手：跨源补链，完整链优先于试听。
+    let need_cross = resolved.as_ref().is_none_or(|c| c.trial || !complete(c, req.duration_seconds));
+    if need_cross {
+        if let (Some(title), Some(artist)) = (req.title.as_deref(), req.artist.as_deref()) {
+            if !title.trim().is_empty() {
+                let (cross, cdiag) = app.cross_resolve(
+                    &req.platform, title, artist, internal, req.duration_seconds).await;
+                detail.extend(cdiag);
+                if cross.is_some() { resolved = cross; }
+            }
+        }
+    }
+    if resolved.is_none() {
+        detail.push(format!("class={}", classify(&detail)));
+    }
     app.record(&req.platform, &req.quality, resolved.is_some(), t0.elapsed().as_millis() as u64,
-        resolved.as_ref().map(|c| c.size).unwrap_or(0)).await;
+        resolved.as_ref().map(|c| c.size).unwrap_or(0),
+        req.title.as_deref().unwrap_or(""), &detail).await;
     match resolved {
         Some(chain) => (
             StatusCode::OK,
@@ -1354,7 +1524,8 @@ struct ApiKey { id: String, name: String, hash: String, rate_per_minute: u32,
 #[derive(Default)]
 struct Stats { total: u64, ok: u64, day: i64, today: u64, today_ok: u64 }
 #[derive(Clone, Serialize)]
-struct LogEntry { ts: i64, platform: String, quality: String, ok: bool, ms: u64, bytes: i64 }
+struct LogEntry { ts: i64, platform: String, quality: String, ok: bool, ms: u64, bytes: i64,
+    title: String, class: String, detail: Vec<String> }
 
 fn now_secs() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) }
 fn keys_file() -> String { std::env::var("KEYS_FILE").unwrap_or_else(|_| "/opt/yieyu-music-rust-api/keys.json".into()) }
@@ -1420,7 +1591,8 @@ impl App {
         save_keys(&keys);
         Some(out)
     }
-    async fn record(&self, platform: &str, quality: &str, ok: bool, ms: u64, bytes: i64) {
+    async fn record(&self, platform: &str, quality: &str, ok: bool, ms: u64, bytes: i64,
+        title: &str, detail: &[String]) {
         let day = now_secs() / 86400;
         let mut st = self.stats.lock().await;
         if st.day != day { st.day = day; st.today = 0; st.today_ok = 0; }
@@ -1428,7 +1600,9 @@ impl App {
         if ok { st.ok += 1; st.today_ok += 1; }
         drop(st);
         let mut logs = self.logs.lock().await;
-        logs.push(LogEntry { ts: now_secs(), platform: platform.into(), quality: quality.into(), ok, ms, bytes });
+        logs.push(LogEntry { ts: now_secs(), platform: platform.into(), quality: quality.into(), ok, ms, bytes,
+            title: title.into(), class: if ok { "ok".into() } else { classify(detail).into() },
+            detail: detail.to_vec() });
         let excess = logs.len().saturating_sub(500); if excess > 0 { logs.drain(0..excess); }
     }
 }
@@ -1724,6 +1898,16 @@ mod tests {
         assert_eq!(kugou_actual_quality("https://x/a.mp3", 320, 10_555_771, Some(263)), "320k");
         assert_eq!(kugou_actual_quality("https://x/a.mp3", 0, 4_222_435, Some(263)), "128k");
         assert_eq!(kugou_actual_quality("https://x/a.flac", 0, 29_406_052, Some(263)), "flac");
+    }
+
+    #[test]
+    fn cross_match_strict() {
+        assert!(same_song("山丘", "李宗盛", Some(438), "山丘", "李宗盛", Some(438)));
+        assert!(!same_song("山丘", "李宗盛", Some(438), "山丘", "李宗盛", Some(224)));
+        assert!(!same_song("我不难过", "孙燕姿", Some(272), "我不难过 (cover: 孙燕姿)", "刘慧", Some(330)));
+        assert_eq!(extract_fields("{'NAME':'山丘'},{'NAME':'成都'}", "'NAME':'"), vec!["山丘", "成都"]);
+        assert_eq!(classify(&["master:fee=1 url=null".into()]), "paid_rights");
+        assert_eq!(classify(&["qq M500:purl=null cookie=false".into()]), "qq_anonymous");
     }
 
     #[test]
