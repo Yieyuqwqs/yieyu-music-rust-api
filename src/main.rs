@@ -1,0 +1,1091 @@
+//! 夜雨自有解析 Rust 服务：网易云 + 酷我 + 酷狗，逐平台真字节通。
+//! 主链路 Go 服务不动；协议与现行 lx 形状同形，App 不用改。
+//! 扫码登录/保活状态机为自有实现，只借「扫码→存 cookie→定时刷新」的思路，
+//! 不抄任何 AGPL 代码。
+
+use axum::{
+    extract::State,
+    http::{HeaderMap, StatusCode},
+    response::Json,
+    routing::{get, post},
+    Router,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::Mutex;
+
+// ---------- 音质梯子 ----------
+
+/// 母带梯子：master→flac→320k→128k。flac24bit 请求从 flac 起试。
+pub fn ladder(requested: &str) -> Vec<&'static str> {
+    let all = ["master", "flac", "320k", "128k"];
+    let start = match requested {
+        "master" => 0,
+        "flac24bit" | "flac" => 1,
+        "320k" => 2,
+        "128k" => 3,
+        _ => return vec![],
+    };
+    all[start..].to_vec()
+}
+
+fn wy_level(quality: &str) -> &'static str {
+    match quality {
+        "master" => "jymaster",
+        "flac" => "lossless",
+        "320k" => "exhigh",
+        _ => "standard",
+    }
+}
+
+/// 按上游真实 level/br/type 报档，不冒充。
+pub fn actual_quality(level: &str, br: i64, ty: &str, requested: &str) -> &'static str {
+    match level {
+        "jymaster" => return "master",
+        "hires" => return "flac24bit",
+        "lossless" => return "flac",
+        _ => {}
+    }
+    if ty.eq_ignore_ascii_case("flac") {
+        return "flac";
+    }
+    match br {
+        1..=128_000 => "128k",
+        128_001..=320_000 => "320k",
+        _ => match requested {
+            "master" => "master",
+            "flac" => "flac",
+            "320k" => "320k",
+            _ => "128k",
+        },
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chain {
+    pub url: String,
+    pub qual: &'static str,
+    pub trial: bool,
+    pub expi: i64,
+    pub size: i64,
+}
+
+/// 梯子编排：完整链首链即停；temp 只暂存兜底，全档无完整才交 temp。
+/// fetch 由调用方注入，方便单测钉死口径。
+pub async fn run_ladder<F, Fut>(requested: &str, mut fetch: F) -> Option<Chain>
+where
+    F: FnMut(&'static str) -> Fut,
+    Fut: std::future::Future<Output = Option<Chain>>,
+{
+    let mut temp: Option<Chain> = None;
+    for q in ladder(requested) {
+        if let Some(chain) = fetch(q).await {
+            if chain.trial {
+                temp.get_or_insert(chain);
+            } else {
+                return Some(chain);
+            }
+        }
+    }
+    temp
+}
+
+// ---------- 探测缓存与失败冷却 ----------
+
+#[derive(Default)]
+pub struct ProbeCache {
+    /// (songid, quality) -> 冷却到期时刻：刚失败的档短时间内不重打，护账号。
+    cooldown: HashMap<(String, &'static str), Instant>,
+    /// songid -> (最高完整档, 记录时刻)：探测结果缓存，TTL 内跳过注定更高的档。
+    best: HashMap<String, (&'static str, Instant)>,
+}
+
+const COOLDOWN: Duration = Duration::from_secs(45);
+const PROBE_TTL: Duration = Duration::from_secs(600);
+
+impl ProbeCache {
+    pub fn cooling(&self, id: &str, q: &'static str) -> bool {
+        self.cooldown
+            .get(&(id.to_string(), q))
+            .is_some_and(|t| *t > Instant::now())
+    }
+    pub fn mark_fail(&mut self, id: &str, q: &'static str) {
+        self.cooldown
+            .insert((id.to_string(), q), Instant::now() + COOLDOWN);
+    }
+    pub fn mark_best(&mut self, id: &str, qual: &'static str) {
+        self.best.insert(id.to_string(), (qual, Instant::now()));
+    }
+    /// 探测缓存说最高只能到 best 时，梯子里高于 best 的档跳过。
+    pub fn skip_above_best(&self, id: &str, q: &str) -> bool {
+        let rank = |s: &str| match s {
+            "master" => 4,
+            "flac24bit" => 3,
+            "flac" => 2,
+            "320k" => 1,
+            _ => 0,
+        };
+        match self.best.get(id) {
+            Some((best, at)) if at.elapsed() < PROBE_TTL => rank(q) > rank(best),
+            _ => false,
+        }
+    }
+}
+
+// ---------- 扫码登录 + cookie 保活状态机（自有实现） ----------
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthState {
+    Idle,
+    WaitingScan,
+    WaitingConfirm,
+    Authorized,
+    Expired,
+    Failed,
+}
+
+pub struct Auth {
+    pub state: AuthState,
+    pub unikey: Option<String>,
+    pub cookie: Option<String>,
+    pub last_refresh: Option<Instant>,
+}
+
+fn cookie_file() -> Option<String> {
+    std::env::var("WY_COOKIE_FILE").ok().filter(|s| !s.is_empty())
+}
+
+impl Auth {
+    fn new() -> Self {
+        // 自有账号 cookie：环境变量优先，其次扫码后持久化的文件（600，不进日志/响应）。
+        let cookie = std::env::var("WY_COOKIE")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                cookie_file()
+                    .and_then(|p| std::fs::read_to_string(p).ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            });
+        Self {
+            state: if cookie.is_some() {
+                AuthState::Authorized
+            } else {
+                AuthState::Idle
+            },
+            unikey: None,
+            cookie,
+            last_refresh: None,
+        }
+    }
+}
+
+// ---------- 服务 ----------
+
+pub struct App {
+    http: reqwest::Client,
+    auth: Mutex<Auth>,
+    probe: Mutex<ProbeCache>,
+    public_token: Option<String>,
+    /// 服务内限流：公网直达形态，鉴权+限流都在服务内，不套代理转发。
+    rate: Mutex<HashMap<String, (Instant, u32)>>,
+    rate_per_minute: u32,
+}
+
+impl App {
+    async fn allow(&self, key: &str) -> bool {
+        let mut rate = self.rate.lock().await;
+        let entry = rate
+            .entry(key.to_string())
+            .or_insert((Instant::now(), 0));
+        if entry.0.elapsed() >= Duration::from_secs(60) {
+            *entry = (Instant::now(), 0);
+        }
+        entry.1 += 1;
+        entry.1 <= self.rate_per_minute
+    }
+}
+
+// ---------- 夜雨自有协议 v1（路径/参数/响应/音质词/错误码全自有） ----------
+
+#[derive(Deserialize)]
+struct ResolveReq {
+    platform: String,
+    track_id: String,
+    quality: String,
+    duration_seconds: Option<i64>,
+}
+
+#[derive(Serialize)]
+struct StreamOut {
+    url: String,
+    quality: String,
+    trial: bool,
+    expires_in_seconds: i64,
+    bytes: i64,
+}
+
+#[derive(Serialize)]
+struct ErrorOut {
+    code: &'static str,
+    message: String,
+}
+
+#[derive(Serialize)]
+struct Envelope {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream: Option<StreamOut>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<ErrorOut>,
+    /// 失败诊断：每档上游 code/是否给链/level，不含 cookie 与链本体。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    detail: Vec<String>,
+}
+
+fn fail(status: StatusCode, code: &'static str, message: &str) -> (StatusCode, Json<Envelope>) {
+    (
+        status,
+        Json(Envelope {
+            ok: false,
+            stream: None,
+            error: Some(ErrorOut {
+                code,
+                message: message.to_string(),
+            }),
+            detail: vec![],
+        }),
+    )
+}
+
+/// 自有音质词 -> 内部梯子档。studio 母带 / lossless 无损 / high 高品 / standard 标准。
+fn own_quality(q: &str) -> Option<&'static str> {
+    match q {
+        "studio" => Some("master"),
+        "lossless" => Some("flac"),
+        "high" => Some("320k"),
+        "standard" => Some("128k"),
+        _ => None,
+    }
+}
+
+/// 内部档 -> 自有音质词报档，不冒充。
+fn own_quality_name(internal: &str) -> &'static str {
+    match internal {
+        "master" => "studio",
+        "flac24bit" | "flac" => "lossless",
+        "320k" => "high",
+        _ => "standard",
+    }
+}
+
+const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36";
+
+// 官方 weapi 请求形态（公开协议事实，自有实现）：裸 GET /api/... 匿名被回空链，
+// 必须 POST /weapi/... 带 params/encSecKey 双层 AES-CBC 加密 + 客户端指纹 cookie。
+// 固定 secret 的 encSecKey 预计算写死，服务端只验能解出 secret，不要求每次随机。
+const WEAPI_PRESET: &[u8; 16] = b"0CoJUm6Qyw8W8jud";
+const WEAPI_SECRET: &[u8; 16] = b"YieyuRustApi2026";
+const WEAPI_IV: &[u8; 16] = b"0102030405060708";
+const WEAPI_ENC_SEC_KEY: &str = "9305ce3b0e3ba76cc69ea6fcf314cb290255b5885f757a2db3b340ce5a88d4acc17fd5416a5ab6cc4021d9607b581ed274130f0c52d4daa6b6801e4ad03ffcb7f9052740805ebdd616c67561bc2d04945b0624ff8790ad12d38811f8cf73b3a7e64c5502583e65c61cf257d9d02d2542ac92e6062f3073b73b1ed8e7b1a57971";
+/// 客户端指纹：缺了官方接口回 code200 但 url=null。
+const FINGERPRINT: &str = "os=pc; appver=2.10.11.201538; osver=10.0.19041.1415; channel=netease; WNMCID=yieyu.1700000000000.01.0; deviceId=yieyu-rust-api; _ntes_nuid=0123456789abcdef0123456789abcdef; NMTID=00yieyu;";
+
+fn aes_cbc_b64(data: &[u8], key: &[u8; 16]) -> String {
+    use aes::cipher::{block_padding::Pkcs7, BlockEncryptMut, KeyIvInit};
+    use base64::Engine;
+    let enc = cbc::Encryptor::<aes::Aes128>::new(key.into(), WEAPI_IV.into());
+    base64::engine::general_purpose::STANDARD.encode(enc.encrypt_padded_vec_mut::<Pkcs7>(data))
+}
+
+fn weapi_params(payload: &serde_json::Value) -> String {
+    let once = aes_cbc_b64(payload.to_string().as_bytes(), WEAPI_PRESET);
+    aes_cbc_b64(once.as_bytes(), WEAPI_SECRET)
+}
+
+impl App {
+    /// 公网直达鉴权：设了 PUBLIC_TOKEN 时所有业务接口都要带对 key，扫码接口也不例外。
+    fn token_ok(&self, key: Option<&str>) -> bool {
+        self.public_token
+            .as_deref()
+            .is_none_or(|token| key == Some(token))
+    }
+
+    async fn cookie(&self) -> Option<String> {
+        self.auth.lock().await.cookie.clone()
+    }
+
+    /// 单档取链：官方 v1 level 接口。回 (链, 诊断)，诊断不含 cookie/链本体。
+    async fn fetch_tier(&self, id: &str, quality: &'static str) -> (Option<Chain>, String) {
+        let encode = if matches!(quality, "master" | "flac") {
+            "flac"
+        } else {
+            "aac"
+        };
+        let payload = serde_json::json!({
+            "ids": format!("[{id}]"),
+            "level": wy_level(quality),
+            "encodeType": encode,
+            "csrf_token": "",
+        });
+        let form = [
+            ("params", weapi_params(&payload)),
+            ("encSecKey", WEAPI_ENC_SEC_KEY.to_string()),
+        ];
+        let user_cookie = self.cookie().await;
+        let has_cookie = user_cookie.is_some();
+        let cookie = match &user_cookie {
+            Some(c) => format!("{FINGERPRINT} {c}"),
+            None => FINGERPRINT.to_string(),
+        };
+        let req = self
+            .http
+            .post("https://music.163.com/weapi/song/enhance/player/url/v1?csrf_token=")
+            .header("User-Agent", UA)
+            .header("Referer", "https://music.163.com/")
+            .header("Cookie", cookie)
+            .form(&form);
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => return (None, format!("{quality}:net_err cookie={has_cookie} {e}")),
+        };
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        let body: serde_json::Value = match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(_) => {
+                return (
+                    None,
+                    format!("{quality}:http={status} body_len={} cookie={has_cookie}", text.len()),
+                )
+            }
+        };
+        let code = body.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
+        let Some(item) = body.get("data").and_then(|d| d.get(0)) else {
+            return (None, format!("{quality}:http={status} code={code} no_data cookie={has_cookie}"));
+        };
+        let link = item.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        if !link.starts_with("http") {
+            let fee = item.get("fee").and_then(|v| v.as_i64()).unwrap_or(-1);
+            let item_code = item.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
+            let cannot = item
+                .get("freeTrialPrivilege")
+                .and_then(|v| v.get("cannotListenReason"))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(-1);
+            return (
+                None,
+                format!("{quality}:http={status} code={code} item={item_code} cannot={cannot} url=null fee={fee} cookie={has_cookie}"),
+            );
+        }
+        let level = item.get("level").and_then(|v| v.as_str()).unwrap_or("");
+        let br = item.get("br").and_then(|v| v.as_i64()).unwrap_or(0);
+        let ty = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        (Some(Chain {
+            url: link.to_string(),
+            qual: actual_quality(level, br, ty, quality),
+            trial: item
+                .get("freeTrialInfo")
+                .is_some_and(|v| !v.is_null()),
+            expi: item.get("expi").and_then(|v| v.as_i64()).unwrap_or(0),
+            size: item.get("size").and_then(|v| v.as_i64()).unwrap_or(0),
+        }), format!("{quality}:http={status} code={code} url=ok cookie={has_cookie}"))
+    }
+
+
+    /// 酷我单档取链：官方 anti.s convert_url3（公开接口事实，自有实现）。
+    /// format=mp3&br=320kmp3 形态实测；flac 档 format=flac&br=2000kflac。
+    /// 拿到链后 Range 探总大小，按大小/曲长报真实档，防静默降档冒充。
+    async fn fetch_tier_kuwo(
+        &self,
+        id: &str,
+        quality: &'static str,
+        duration: Option<i64>,
+    ) -> (Option<Chain>, String) {
+        let (format, br) = match quality {
+            "master" | "flac" => ("flac", "2000kflac"),
+            "320k" => ("mp3", "320kmp3"),
+            _ => ("mp3", "128kmp3"),
+        };
+        let id = id.trim_start_matches("MUSIC_");
+        let url = format!(
+            "http://antiserver.kuwo.cn/anti.s?type=convert_url3&rid=MUSIC_{id}&format={format}&br={br}&response=url"
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .header("User-Agent", UA)
+            .header("Referer", "https://www.kuwo.cn/")
+            .send()
+            .await;
+        let resp = match resp {
+            Ok(r) => r,
+            Err(e) => return (None, format!("kuwo {quality}:net_err {e}")),
+        };
+        let status = resp.status().as_u16();
+        let body: serde_json::Value = resp.json().await.unwrap_or_default();
+        let code = body.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
+        let link = body.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        if code != 200 || !link.starts_with("http") {
+            return (None, format!("kuwo {quality}:http={status} code={code} url=null"));
+        }
+        let size = self.probe_size(link).await;
+        if size == 0 {
+            // 探不到总大小就不交链：占位/试听片段冒充完整的口子堵死。
+            return (None, format!("kuwo {quality}:http={status} code={code} size_unknown"));
+        }
+        if size < 512 * 1024 {
+            return (None, format!("kuwo {quality}:http={status} code={code} placeholder bytes={size}"));
+        }
+        let qual = kuwo_actual_quality(link, size, duration, quality);
+        (
+            Some(Chain {
+                url: link.to_string(),
+                qual,
+                trial: false,
+                expi: 0,
+                size,
+            }),
+            format!("kuwo {quality}:http={status} code={code} url=ok bytes={size} actual={qual}"),
+        )
+    }
+
+    /// Range 探总大小：206 的 Content-Range 尾数就是全长，实拉 1 字节不费流量。
+    async fn probe_size(&self, url: &str) -> i64 {
+        // 酷我 CDN https 在 rustls 下连不上（实测），探大小走 http 同路径，链本体仍交 https。
+        let probe_url = url.replacen("https://", "http://", 1);
+        let resp = self
+            .http
+            .get(&probe_url)
+            .header("User-Agent", UA)
+            .header("Referer", "https://www.kuwo.cn/")
+            .header("Range", "bytes=0-0")
+            .send()
+            .await;
+        let Ok(resp) = resp else { return 0 };
+        if let Some(range) = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+        {
+            if let Some(total) = range.rsplit('/').next() {
+                if let Ok(n) = total.parse::<i64>() {
+                    return n;
+                }
+            }
+        }
+        resp.content_length().map(|n| n as i64).unwrap_or(0)
+    }
+
+    /// 酷狗取链：官方 getdata 形态（公开接口事实，自有实现，与咱 Go 自有版同形态）。
+    /// track_id 形如 hash 或 hash|album_id，hash 本身定档；报档按 bitrate/大小算，不冒充。
+    /// getdata 被风控（err 30020）时退 playInfo 免费档。海外出口两路都被风控/限频，
+    /// 北京出口验真字节。探不到总大小或占位片段不交链。
+    async fn fetch_kugou(&self, id: &str, duration: Option<i64>) -> (Option<Chain>, String) {
+        let (hash, album) = match id.split_once('|') {
+            Some((h, a)) => (h.trim().to_lowercase(), a.trim().to_string()),
+            None => (id.trim().to_lowercase(), "0".to_string()),
+        };
+        let url = format!(
+            "https://www.kugou.com/yy/index.php?r=play/getdata&hash={hash}&album_id={album}&mid=1&platid=4&dfid=-"
+        );
+        let mut diag = String::new();
+        if let Ok(resp) = self
+            .http
+            .get(&url)
+            .header("User-Agent", UA)
+            .header("Referer", "https://www.kugou.com/")
+            .send()
+            .await
+        {
+            let status = resp.status().as_u16();
+            let body: serde_json::Value = resp.json().await.unwrap_or_default();
+            let st = body.get("status").and_then(|v| v.as_i64()).unwrap_or(0);
+            let err = body.get("err_code").and_then(|v| v.as_i64()).unwrap_or(0);
+            let data = body.get("data").cloned().unwrap_or_default();
+            let link = ["play_url", "play_backup_url"]
+                .iter()
+                .filter_map(|k| data.get(k).and_then(|v| v.as_str()))
+                .find(|s| s.starts_with("http"))
+                .unwrap_or("")
+                .to_string();
+            if st == 1 && !link.is_empty() {
+                let bitrate = data.get("bitrate").and_then(|v| v.as_i64()).unwrap_or(0);
+                let size = self.probe_size(&link).await;
+                if size >= 512 * 1024 {
+                    let qual = kugou_actual_quality(&link, bitrate, size, duration);
+                    return (
+                        Some(Chain { url: link, qual, trial: false, expi: 0, size }),
+                        format!("kugou getdata:http={status} status=1 url=ok bytes={size} actual={qual}"),
+                    );
+                }
+                diag = format!("kugou getdata:http={status} status=1 placeholder bytes={size}");
+            } else {
+                diag = format!("kugou getdata:http={status} status={st} err={err} url=null");
+            }
+        } else {
+            diag = "kugou getdata:net_err".to_string();
+        }
+        // playInfo 兜底：只给免费档，按 bitRate/fileSize 报档。
+        let url = format!("https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash={hash}");
+        let resp = self
+            .http
+            .get(&url)
+            .header("User-Agent", UA)
+            .header("Referer", "https://www.kugou.com/")
+            .send()
+            .await;
+        let Ok(resp) = resp else {
+            return (None, format!("{diag}; kugou playInfo:net_err"));
+        };
+        let status = resp.status().as_u16();
+        let body: serde_json::Value = resp.json().await.unwrap_or_default();
+        let st = body.get("status").and_then(|v| v.as_i64()).unwrap_or(0);
+        let err = body.get("errcode").and_then(|v| v.as_i64()).unwrap_or(0);
+        let link = ["url", "backup_url"]
+            .iter()
+            .filter_map(|k| body.get(k).and_then(|v| v.as_str()))
+            .find(|s| s.starts_with("http"))
+            .unwrap_or("")
+            .to_string();
+        if st != 1 || link.is_empty() {
+            return (None, format!("{diag}; kugou playInfo:http={status} status={st} err={err} url=null"));
+        }
+        let bitrate = body.get("bitRate").and_then(|v| v.as_i64()).unwrap_or(0);
+        let mut size = body.get("fileSize").and_then(|v| v.as_i64()).unwrap_or(0);
+        if size == 0 {
+            size = self.probe_size(&link).await;
+        }
+        if size < 512 * 1024 {
+            return (None, format!("{diag}; kugou playInfo:http={status} status=1 placeholder bytes={size}"));
+        }
+        let qual = kugou_actual_quality(&link, bitrate, size, duration);
+        (
+            Some(Chain { url: link, qual, trial: false, expi: 0, size }),
+            format!("{diag}; kugou playInfo:http={status} status=1 url=ok bytes={size} actual={qual}"),
+        )
+    }
+
+    async fn resolve(
+        &self,
+        platform: &str,
+        id: &str,
+        requested: &str,
+        duration: Option<i64>,
+    ) -> (Option<Chain>, Vec<String>) {
+        let mut temp: Option<Chain> = None;
+        let mut detail = vec![];
+        let cache_key = format!("{platform}:{id}");
+        if platform == "kugou" {
+            // hash 本身定档，只打一次，防重复请求触发酷狗限频。
+            let (got, diag) = self.fetch_kugou(id, duration).await;
+            detail.push(diag);
+            return (got.filter(|c| complete(c, duration)), detail);
+        }
+        for q in ladder(requested) {
+            if platform == "kuwo" && q == "flac" && requested == "master" {
+                continue;
+            }
+            {
+                let probe = self.probe.lock().await;
+                if probe.cooling(&cache_key, q) || probe.skip_above_best(&cache_key, q) {
+                    continue;
+                }
+            }
+            let (got, diag) = match platform {
+                "kuwo" => self.fetch_tier_kuwo(id, q, duration).await,
+                _ => self.fetch_tier(id, q).await,
+            };
+            detail.push(diag);
+            match got {
+                Some(chain) if !chain.trial && complete(&chain, duration) => {
+                    self.probe.lock().await.mark_best(&cache_key, chain.qual);
+                    return (Some(chain), detail);
+                }
+                Some(chain) => {
+                    temp.get_or_insert(chain);
+                }
+                None => self.probe.lock().await.mark_fail(&cache_key, q),
+            }
+        }
+        (temp, detail)
+    }
+}
+
+/// 酷我报档：flac 后缀才报无损；mp3 按大小/曲长算真实码率，不冒充 320k。
+pub fn kuwo_actual_quality(url: &str, size: i64, duration: Option<i64>, requested: &str) -> &'static str {
+    if url.to_lowercase().contains(".flac") {
+        return "flac";
+    }
+    match duration {
+        Some(d) if d > 0 && size > 0 => {
+            let kbps = size * 8 / d / 1000;
+            if kbps >= 256 { "320k" } else { "128k" }
+        }
+        _ => match requested {
+            "master" | "flac" | "320k" => "320k",
+            _ => "128k",
+        },
+    }
+}
+
+/// 酷狗报档：flac 后缀才报无损；bitrate 优先，缺了按大小/曲长算，不冒充。
+pub fn kugou_actual_quality(url: &str, bitrate_kbps: i64, size: i64, duration: Option<i64>) -> &'static str {
+    if url.to_lowercase().contains(".flac") {
+        return "flac";
+    }
+    let kbps = if bitrate_kbps > 0 {
+        bitrate_kbps
+    } else {
+        match duration {
+            Some(d) if d > 0 && size > 0 => size * 8 / d / 1000,
+            _ => 0,
+        }
+    };
+    if kbps >= 256 { "320k" } else { "128k" }
+}
+
+/// 完整判定：非试听且大小对得上曲长（64kbps 下限），防试听片段冒充完整。
+pub fn complete(chain: &Chain, duration: Option<i64>) -> bool {
+    if chain.trial {
+        return false;
+    }
+    match duration {
+        Some(d) if d > 0 && chain.size > 0 => chain.size >= d * 8_000,
+        _ => true,
+    }
+}
+
+async fn health() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "ok": true,
+        "service": "yieyu-music-rust-api",
+        "protocol": "yieyu/v1",
+        "platforms": ["netease", "kuwo", "kugou"],
+    }))
+}
+
+fn header_key(headers: &HeaderMap) -> Option<&str> {
+    headers.get("x-yieyu-key").and_then(|v| v.to_str().ok())
+}
+
+async fn resolve_handler(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(req): Json<ResolveReq>,
+) -> (StatusCode, Json<Envelope>) {
+    if !app.token_ok(header_key(&headers)) {
+        return fail(StatusCode::UNAUTHORIZED, "YIEYU_UNAUTHORIZED", "密钥不对");
+    }
+    if !app.allow(header_key(&headers).unwrap_or("anon")).await {
+        return fail(StatusCode::TOO_MANY_REQUESTS, "YIEYU_RATE_LIMITED", "请求太频");
+    }
+    if !matches!(req.platform.as_str(), "netease" | "kuwo" | "kugou") {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "YIEYU_PLATFORM_UNSUPPORTED",
+            "该平台还没接通",
+        );
+    }
+    let Some(internal) = own_quality(&req.quality) else {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "YIEYU_QUALITY_INVALID",
+            "音质词不对",
+        );
+    };
+    let (resolved, detail) = app.resolve(&req.platform, &req.track_id, internal, req.duration_seconds).await;
+    match resolved {
+        Some(chain) => (
+            StatusCode::OK,
+            Json(Envelope {
+                ok: true,
+                stream: Some(StreamOut {
+                    url: chain.url,
+                    quality: own_quality_name(chain.qual).to_string(),
+                    trial: chain.trial,
+                    expires_in_seconds: chain.expi,
+                    bytes: chain.size,
+                }),
+                error: None,
+                detail,
+            }),
+        ),
+        None => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(Envelope {
+                ok: false,
+                stream: None,
+                error: Some(ErrorOut {
+                    code: "YIEYU_NO_STREAM",
+                    message: "没拿到能播的链（账号权益/地区）".into(),
+                }),
+                detail,
+            }),
+        ),
+    }
+}
+
+/// 扫码开始：拿 unikey，状态机进 WaitingScan，前端拿 key 拼二维码。
+async fn qr_start(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<serde_json::Value>) {
+    if !app.token_ok(header_key(&headers)) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"code":401,"msg":"token 不对"})),
+        );
+    }
+    let url = "https://music.163.com/api/login/qrcode/unikey?type=1";
+    let body: Option<serde_json::Value> = async {
+        app.http
+            .get(url)
+            .header("User-Agent", UA)
+            .header("Referer", "https://music.163.com/")
+            .send()
+            .await
+            .ok()?
+            .json()
+            .await
+            .ok()
+    }
+    .await;
+    let unikey = body
+        .as_ref()
+        .and_then(|b| b.get("unikey"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    match unikey {
+        Some(key) => {
+            let mut auth = app.auth.lock().await;
+            auth.state = AuthState::WaitingScan;
+            auth.unikey = Some(key.clone());
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({"code":200,"unikey":key,"state":"waiting_scan"})),
+            )
+        }
+        None => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({"code":502,"msg":"拿不到 unikey"})),
+        ),
+    }
+}
+
+/// 扫码轮询：801 待扫 / 802 待确认 / 803 成功存 cookie / 800 过期。
+async fn qr_check(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<serde_json::Value>) {
+    if !app.token_ok(header_key(&headers)) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"code":401,"msg":"token 不对"})),
+        );
+    }
+    let key = {
+        let auth = app.auth.lock().await;
+        match &auth.unikey {
+            Some(k) => k.clone(),
+            None => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"code":400,"msg":"先 qr/start"})),
+                )
+            }
+        }
+    };
+    let url = format!("https://music.163.com/api/login/qrcode/client/login?type=1&key={key}");
+    let resp = app
+        .http
+        .get(&url)
+        .header("User-Agent", UA)
+        .header("Referer", "https://music.163.com/")
+        .send()
+        .await;
+    let Ok(resp) = resp else {
+        return (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({"code":502,"msg":"轮询失败"})),
+        );
+    };
+    let cookies: Vec<String> = resp
+        .headers()
+        .get_all(reqwest::header::SET_COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .map(|s| s.split(';').next().unwrap_or("").to_string())
+        .collect();
+    let body: serde_json::Value = resp.json().await.unwrap_or_default();
+    let code = body.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
+    let mut auth = app.auth.lock().await;
+    auth.state = match code {
+        801 => AuthState::WaitingScan,
+        802 => AuthState::WaitingConfirm,
+        803 => {
+            if !cookies.is_empty() {
+                let joined = cookies.join("; ");
+                if let Some(path) = cookie_file() {
+                    let _ = std::fs::write(&path, &joined);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(
+                            &path,
+                            std::fs::Permissions::from_mode(0o600),
+                        );
+                    }
+                }
+                auth.cookie = Some(joined);
+            }
+            auth.last_refresh = Some(Instant::now());
+            AuthState::Authorized
+        }
+        800 => AuthState::Expired,
+        _ => AuthState::Failed,
+    };
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({"code":code,"state":auth.state})),
+    )
+}
+
+
+/// 扫码页（手机浏览器开）：页面自己调 qr/start 渲染二维码、轮询 qr/check。
+/// key 从地址栏 ?key= 读，只在浏览器本地用；二维码内容是网易云官方登录链接。
+async fn qr_page() -> axum::response::Html<&'static str> {
+    axum::response::Html(QR_PAGE)
+}
+
+const QR_PAGE: &str = r#"<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>夜雨解析 网易云扫码</title>
+<script src="https://cdn.jsdelivr.net/npm/qrcodejs@1.0.0/qrcode.min.js"></script>
+<style>body{font-family:sans-serif;text-align:center;padding:24px;background:#111;color:#eee}
+#qr{background:#fff;padding:16px;display:inline-block;border-radius:12px}
+#qr img,#qr canvas{display:block}</style></head><body>
+<h2>网易云扫码授权</h2><p id="tip">正在拿二维码…</p><div id="qr"></div>
+<p>用网易云音乐 App 扫一扫，扫完在手机上点确认登录</p>
+<script>
+const key=new URLSearchParams(location.search).get('key')||'';
+const H={'x-yieyu-key':key};
+async function start(){
+  const r=await fetch('/yieyu/v1/accounts/netease/qr/start',{method:'POST',headers:H});
+  const j=await r.json();
+  if(!j.unikey){document.getElementById('tip').textContent='拿码失败 '+JSON.stringify(j);return;}
+  new QRCode(document.getElementById('qr'),{text:'https://music.163.com/login?codekey='+j.unikey,width:240,height:240});
+  document.getElementById('tip').textContent='等待扫码…';
+  poll();
+}
+async function poll(){
+  const r=await fetch('/yieyu/v1/accounts/netease/qr/check',{method:'POST',headers:H});
+  const j=await r.json();
+  const tip=document.getElementById('tip');
+  if(j.code===803){tip.textContent='授权成功 可以关掉这个页面了';return;}
+  if(j.code===802)tip.textContent='已扫码 请在网易云里点确认';
+  if(j.code===800){tip.textContent='二维码过期 刷新页面重来';return;}
+  setTimeout(poll,2000);
+}
+start();
+</script></body></html>"#;
+
+async fn auth_status(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<serde_json::Value>) {
+    if !app.token_ok(header_key(&headers)) {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"code":401,"msg":"token 不对"})),
+        );
+    }
+    let auth = app.auth.lock().await;
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "state": auth.state,
+            "has_cookie": auth.cookie.is_some(),
+        })),
+    )
+}
+
+/// cookie 保活：授权后每 6 小时刷新一次登录态，失败不降级匿名硬撑、如实标 Failed。
+async fn keepalive(app: Arc<App>) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
+        let cookie = app.cookie().await;
+        let Some(cookie) = cookie else { continue };
+        let ok = app
+            .http
+            .get("https://music.163.com/api/login/token/refresh")
+            .header("User-Agent", UA)
+            .header("Referer", "https://music.163.com/")
+            .header("Cookie", cookie)
+            .send()
+            .await
+            .is_ok_and(|r| r.status().is_success());
+        let mut auth = app.auth.lock().await;
+        if ok {
+            auth.last_refresh = Some(Instant::now());
+        } else {
+            auth.state = AuthState::Failed;
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() {
+    let app = Arc::new(App {
+        http: reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .expect("http client"),
+        auth: Mutex::new(Auth::new()),
+        probe: Mutex::new(ProbeCache::default()),
+        public_token: std::env::var("PUBLIC_TOKEN").ok().filter(|s| !s.is_empty()),
+        rate: Mutex::new(HashMap::new()),
+        rate_per_minute: std::env::var("RATE_LIMIT_PER_MINUTE")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(90),
+    });
+    tokio::spawn(keepalive(app.clone()));
+    let router = Router::new()
+        .route("/yieyu/v1/health", get(health))
+        .route("/yieyu/v1/resolve", post(resolve_handler))
+        .route("/yieyu/v1/accounts/netease/qr/start", post(qr_start))
+        .route("/yieyu/v1/accounts/netease/qr/check", post(qr_check))
+        .route("/yieyu/v1/accounts/netease/status", get(auth_status))
+        .route("/yieyu/v1/accounts/netease/qr/page", get(qr_page))
+        .with_state(app);
+    let addr = std::env::var("LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:18081".into());
+    let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
+    eprintln!(
+        "yieyu-resolve-rust-pilot listening {addr} ts={}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    );
+    axum::serve(listener, router).await.expect("serve");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn chain(qual: &'static str, trial: bool) -> Chain {
+        Chain {
+            url: "https://example.invalid/a".into(),
+            qual,
+            trial,
+            expi: 0,
+            size: 10_000_000,
+        }
+    }
+
+    #[test]
+    fn own_protocol_quality_words() {
+        assert_eq!(own_quality("studio"), Some("master"));
+        assert_eq!(own_quality("lossless"), Some("flac"));
+        assert_eq!(own_quality("high"), Some("320k"));
+        assert_eq!(own_quality("standard"), Some("128k"));
+        assert_eq!(own_quality("master"), None);
+        assert_eq!(own_quality_name("flac"), "lossless");
+    }
+
+    #[test]
+    fn ladder_order() {
+        assert_eq!(ladder("master"), ["master", "flac", "320k", "128k"]);
+        assert_eq!(ladder("flac"), ["flac", "320k", "128k"]);
+        assert_eq!(ladder("128k"), ["128k"]);
+        assert!(ladder("bogus").is_empty());
+    }
+
+    #[test]
+    fn qual_not_faked() {
+        assert_eq!(actual_quality("jymaster", 0, "flac", "master"), "master");
+        assert_eq!(actual_quality("lossless", 0, "flac", "master"), "flac");
+        assert_eq!(actual_quality("", 128_000, "mp3", "320k"), "128k");
+        assert_eq!(actual_quality("", 320_000, "mp3", "master"), "320k");
+    }
+
+    #[tokio::test]
+    async fn temp_only_fallback() {
+        // 高档只有 temp、低档完整：交完整，不交 temp。
+        let got = run_ladder("master", |q| async move {
+            match q {
+                "master" => Some(chain("master", true)),
+                "320k" => Some(chain("320k", false)),
+                _ => None,
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(got.qual, "320k");
+        assert!(!got.trial);
+        // 全档只有 temp：才交 temp。
+        let got = run_ladder("master", |q| async move {
+            (q == "flac").then(|| chain("flac", true))
+        })
+        .await
+        .unwrap();
+        assert!(got.trial);
+    }
+
+    #[tokio::test]
+    async fn first_complete_stops() {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let got = run_ladder("master", |q| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move { Some(chain(q, false)) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(got.qual, "master");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn cooldown_and_probe() {
+        let mut p = ProbeCache::default();
+        p.mark_fail("1", "master");
+        assert!(p.cooling("1", "master"));
+        assert!(!p.cooling("1", "flac"));
+        p.mark_best("1", "320k");
+        assert!(p.skip_above_best("1", "master"));
+        assert!(p.skip_above_best("1", "flac"));
+        assert!(!p.skip_above_best("1", "320k"));
+    }
+
+    #[test]
+    fn kuwo_qual_not_faked() {
+        // 实测：320k 请求回 3,304,978 字节/206 秒 = 128k，报 standard 不冒充。
+        assert_eq!(kuwo_actual_quality("https://x/a.mp3", 3_304_978, Some(206), "320k"), "128k");
+        assert_eq!(kuwo_actual_quality("https://x/a.mp3", 8_300_000, Some(206), "320k"), "320k");
+        assert_eq!(kuwo_actual_quality("https://x/a.flac", 30_000_000, Some(206), "master"), "flac");
+    }
+
+    #[test]
+    fn kugou_qual_not_faked() {
+        assert_eq!(kugou_actual_quality("https://x/a.mp3", 128, 4_222_435, Some(263)), "128k");
+        assert_eq!(kugou_actual_quality("https://x/a.mp3", 320, 10_555_771, Some(263)), "320k");
+        assert_eq!(kugou_actual_quality("https://x/a.mp3", 0, 4_222_435, Some(263)), "128k");
+        assert_eq!(kugou_actual_quality("https://x/a.flac", 0, 29_406_052, Some(263)), "flac");
+    }
+
+    #[test]
+    fn complete_rejects_trial_and_short() {
+        assert!(!complete(&chain("flac", true), Some(328)));
+        let mut short = chain("128k", false);
+        short.size = 100_000;
+        assert!(!complete(&short, Some(328)));
+        assert!(complete(&chain("320k", false), Some(328)));
+    }
+}
