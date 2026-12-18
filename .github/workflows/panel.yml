@@ -1,5 +1,7 @@
 name: panel
 on: { workflow_dispatch: {}, push: { paths: ["panel/**", ".github/workflows/panel.yml"] } }
+permissions:
+  contents: write
 jobs:
   build:
     runs-on: ubuntu-latest
