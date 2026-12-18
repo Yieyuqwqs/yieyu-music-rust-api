@@ -1,0 +1,21 @@
+name: panel
+on: { workflow_dispatch: {}, push: { paths: ["panel/**", ".github/workflows/panel.yml"] } }
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: "17" }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: "8.11.1" }
+      - run: gradle :app:assembleRelease --no-daemon
+        working-directory: panel
+      - uses: actions/upload-artifact@v4
+        with: { name: yieyu-panel-apk, path: panel/app/build/outputs/apk/release/*.apk }
+      - name: publish ci-panel release
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          cp panel/app/build/outputs/apk/release/*.apk yieyu-panel.apk
+          gh release delete ci-panel --yes --cleanup-tag || true
+          gh release create ci-panel yieyu-panel.apk --title "夜雨 Rust 面板" --notes "控制面板 APP"
