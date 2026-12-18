@@ -7,11 +7,11 @@
 
 ## 健康检查
 `GET /yieyu/v1/health`
-响应：`{"ok":true,"service":"yieyu-music-rust-api","protocol":"yieyu/v1","platforms":["netease","kuwo","kugou","migu"]}`
+响应：`{"ok":true,"service":"yieyu-music-rust-api","protocol":"yieyu/v1","platforms":["netease","kuwo","kugou","migu","bilibili","qq"]}`
 
 ## 解析
 `POST /yieyu/v1/resolve`
-请求体：`{"platform":"netease|kuwo|kugou|migu","track_id":"26598946","quality":"studio","duration_seconds":328}`
+请求体：`{"platform":"netease|kuwo|kugou|migu|bilibili|qq","track_id":"26598946","quality":"studio","duration_seconds":328}`
 
 音质词（自有）：`studio` 母带 / `lossless` 无损 / `high` 高品 / `standard` 标准。
 梯子 studio→lossless→high→standard，完整首链即停，试听链只兜底。报档按真实档，不冒充。
@@ -28,8 +28,16 @@
 `POST /yieyu/v1/accounts/netease/qr/check` 轮询 801 待扫/802 待确认/803 成功/800 过期
 `GET /yieyu/v1/accounts/netease/status` 状态与是否有 cookie（不回 cookie 本体）
 
+## 账号（QQ音乐扫码）
+`POST /yieyu/v1/accounts/qq/qr/start` 拿二维码图 base64
+`POST /yieyu/v1/accounts/qq/qr/check` 轮询 66 待扫/67 待确认/0 成功/65 过期
+`GET /yieyu/v1/accounts/qq/status` 状态与是否有 cookie
+`GET /yieyu/v1/accounts/qq/qr/page?key=<密钥>` 手机扫码页
+
 ## 平台
 - `netease` 网易云：weapi 加密形态，扫码授权后付费歌完整链。
 - `kuwo` 酷我：官方 anti.s 形态，匿名完整链；探不到总大小或占位片段（<512KB）不交链，报档按大小/曲长算真实码率。
 - `kugou` 酷狗：官方 getdata 形态，track_id 形如 `hash|album_id`，hash 本身定档；getdata 被风控时退 playInfo 免费档，报档按 bitrate/大小算，探不到总大小或占位片段（<512KB）不交链。
 - `migu` 咪咕：官方 pc/listen 形态，track_id 形如 `copyrightId|contentId`，toneFlag SQ 无损/HQ 320k/PQ 128k 梯子，探不到总大小或占位片段（<512KB）不交链，报档按大小/曲长算。
+- `bilibili` B站：官方 pagelist+playurl dash 形态，track_id 形如 `BVxxxx` 或 `BVxxxx|cid`；匿名 dash 音频最高约 204kbps 报 standard 不冒充，探不到总大小或占位片段（<512KB）不交链。CDN 拉流必须带请求头 `Referer: https://www.bilibili.com/`（无头 403），播放端对齐时带上。
+- `qq` QQ音乐：官方 musicu vkey 形态，track_id 是 songmid，文件名前缀 F000 无损/M800 320k/M500 128k 梯子；匿名 purl 空被拒，扫码授权后免费歌完整链，探不到总大小或占位片段（<512KB）不交链。
