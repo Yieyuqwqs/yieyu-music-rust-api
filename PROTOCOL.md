@@ -11,7 +11,7 @@
 
 ## 解析
 `POST /yieyu/v1/resolve`
-请求体：`{"platform":"netease|kuwo|kugou|migu|bilibili|qq","track_id":"26598946","quality":"studio","duration_seconds":328}`
+请求体：`{"platform":"netease|kuwo|kugou|migu|bilibili|qq","track_id":"26598946","quality":"studio","duration_seconds":328,"title":"成都","artist":"赵雷"}`。title/artist 可选但强烈建议带：原平台付费/QQ匿名/风控拿不到完整链时，服务端按歌名+歌手+曲长（差≤15秒严格匹配）跨源去酷我/网易/酷狗补完整链，失败 detail 带 class 分类（paid_rights/qq_anonymous/risk_control/region/placeholder_only）。
 
 音质词（自有）：`studio` 母带 / `lossless` 无损 / `high` 高品 / `standard` 标准。
 梯子 studio→lossless→high→standard，完整首链即停，试听链只兜底。报档按真实档，不冒充。
