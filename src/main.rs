@@ -245,6 +245,10 @@ pub struct App {
     /// 服务内限流：公网直达形态，鉴权+限流都在服务内，不套代理转发。
     rate: Mutex<HashMap<String, (Instant, u32)>>,
     rate_per_minute: u32,
+    started: Instant,
+    stats: Mutex<Stats>,
+    logs: Mutex<Vec<LogEntry>>,
+    keys: Mutex<Vec<ApiKey>>,
 }
 
 impl App {
@@ -257,7 +261,7 @@ impl App {
             *entry = (Instant::now(), 0);
         }
         entry.1 += 1;
-        entry.1 <= self.rate_per_minute
+        entry.1 <= self.rate_per_minute.max(1)
     }
 }
 
@@ -966,9 +970,9 @@ async fn resolve_handler(
     headers: HeaderMap,
     Json(req): Json<ResolveReq>,
 ) -> (StatusCode, Json<Envelope>) {
-    if !app.token_ok(header_key(&headers)) {
+    let Some((_limit, _kid)) = app.resolve_auth(header_key(&headers)).await else {
         return fail(StatusCode::UNAUTHORIZED, "YIEYU_UNAUTHORIZED", "密钥不对");
-    }
+    };
     if !app.allow(header_key(&headers).unwrap_or("anon")).await {
         return fail(StatusCode::TOO_MANY_REQUESTS, "YIEYU_RATE_LIMITED", "请求太频");
     }
@@ -986,7 +990,10 @@ async fn resolve_handler(
             "音质词不对",
         );
     };
+    let t0 = Instant::now();
     let (resolved, detail) = app.resolve(&req.platform, &req.track_id, internal, req.duration_seconds).await;
+    app.record(&req.platform, &req.quality, resolved.is_some(), t0.elapsed().as_millis() as u64,
+        resolved.as_ref().map(|c| c.size).unwrap_or(0)).await;
     match resolved {
         Some(chain) => (
             StatusCode::OK,
@@ -1339,6 +1346,200 @@ async fn keepalive(app: Arc<App>) {
     }
 }
 
+
+// ---------- 面板 admin + 密钥分发（主密钥鉴权，普通密钥只解析） ----------
+#[derive(Clone, Serialize, Deserialize)]
+struct ApiKey { id: String, name: String, hash: String, rate_per_minute: u32,
+    expires_at: i64, created_at: i64, revoked: bool, used_today: u64, used_day: i64 }
+#[derive(Default)]
+struct Stats { total: u64, ok: u64, day: i64, today: u64, today_ok: u64 }
+#[derive(Clone, Serialize)]
+struct LogEntry { ts: i64, platform: String, quality: String, ok: bool, ms: u64, bytes: i64 }
+
+fn now_secs() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0) }
+fn keys_file() -> String { std::env::var("KEYS_FILE").unwrap_or_else(|_| "/opt/yieyu-music-rust-api/keys.json".into()) }
+fn load_keys() -> Vec<ApiKey> {
+    std::fs::read_to_string(keys_file()).ok()
+        .and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+fn save_keys(keys: &[ApiKey]) {
+    if let Ok(t) = serde_json::to_string(keys) { save_cookie_file(&keys_file(), &t); }
+}
+fn rand_hex(n: usize) -> String {
+    use std::io::Read;
+    let mut buf = vec![0u8; n];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") { let _ = f.read_exact(&mut buf); }
+    buf.iter().map(|b| format!("{b:02x}")).collect()
+}
+/// SHA-256 自有实现，密钥只存哈希不存明文。
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+    let mut h: [u32; 8] = [0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+    let mut msg = data.to_vec();
+    let bitlen = (data.len() as u64) * 8;
+    msg.push(0x80);
+    while msg.len() % 64 != 56 { msg.push(0); }
+    msg.extend_from_slice(&bitlen.to_be_bytes());
+    for chunk in msg.chunks(64) {
+        let mut w = [0u32; 64];
+        for i in 0..16 { w[i] = u32::from_be_bytes([chunk[i*4],chunk[i*4+1],chunk[i*4+2],chunk[i*4+3]]); }
+        for i in 16..64 {
+            let s0 = w[i-15].rotate_right(7) ^ w[i-15].rotate_right(18) ^ (w[i-15] >> 3);
+            let s1 = w[i-2].rotate_right(17) ^ w[i-2].rotate_right(19) ^ (w[i-2] >> 10);
+            w[i] = w[i-16].wrapping_add(s0).wrapping_add(w[i-7]).wrapping_add(s1);
+        }
+        let (mut a,mut b,mut c,mut d,mut e,mut f,mut g,mut hh) = (h[0],h[1],h[2],h[3],h[4],h[5],h[6],h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g; g = f; f = e; e = d.wrapping_add(t1); d = c; c = b; b = a; a = t1.wrapping_add(t2);
+        }
+        for (i, v) in [a,b,c,d,e,f,g,hh].iter().enumerate() { h[i] = h[i].wrapping_add(*v); }
+    }
+    h.iter().map(|v| format!("{v:08x}")).collect()
+}
+
+impl App {
+    fn master_ok(&self, key: Option<&str>) -> bool { self.token_ok(key) }
+    /// 解析鉴权：主密钥或未吊销未过期的分发密钥。回 (放行, 每分钟限流, 密钥id)。
+    async fn resolve_auth(&self, key: Option<&str>) -> Option<(u32, Option<String>)> {
+        if self.master_ok(key) { return Some((self.rate_per_minute, None)); }
+        let key = key?;
+        let hash = sha256_hex(key.as_bytes());
+        let mut keys = self.keys.lock().await;
+        let now = now_secs();
+        let found = keys.iter_mut().find(|k| k.hash == hash && !k.revoked && k.expires_at > now)?;
+        let day = now / 86400;
+        if found.used_day != day { found.used_day = day; found.used_today = 0; }
+        found.used_today += 1;
+        let out = (found.rate_per_minute, Some(found.id.clone()));
+        save_keys(&keys);
+        Some(out)
+    }
+    async fn record(&self, platform: &str, quality: &str, ok: bool, ms: u64, bytes: i64) {
+        let day = now_secs() / 86400;
+        let mut st = self.stats.lock().await;
+        if st.day != day { st.day = day; st.today = 0; st.today_ok = 0; }
+        st.total += 1; st.today += 1;
+        if ok { st.ok += 1; st.today_ok += 1; }
+        drop(st);
+        let mut logs = self.logs.lock().await;
+        logs.push(LogEntry { ts: now_secs(), platform: platform.into(), quality: quality.into(), ok, ms, bytes });
+        let excess = logs.len().saturating_sub(500); if excess > 0 { logs.drain(0..excess); }
+    }
+}
+
+fn admin_fail() -> (StatusCode, Json<serde_json::Value>) {
+    (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"ok":false,"error":{"code":"YIEYU_UNAUTHORIZED","message":"主密钥不对"}})))
+}
+fn rss_mb() -> f64 {
+    std::fs::read_to_string("/proc/self/status").ok()
+        .and_then(|t| t.lines().find(|l| l.starts_with("VmRSS")).map(|l| l.to_string()))
+        .and_then(|l| l.split_whitespace().nth(1).and_then(|v| v.parse::<f64>().ok()))
+        .map(|kb| kb / 1024.0).unwrap_or(0.0)
+}
+
+async fn admin_status(State(app): State<Arc<App>>, headers: HeaderMap) -> (StatusCode, Json<serde_json::Value>) {
+    if !app.master_ok(header_key(&headers)) { return admin_fail(); }
+    let st = app.stats.lock().await;
+    let (today, today_ok) = (st.today, st.today_ok);
+    drop(st);
+    let wy = app.auth.lock().await.cookie.is_some();
+    let qq = app.qq.lock().await.cookie.is_some();
+    let platforms: Vec<_> = ["netease","kuwo","kugou","migu","bilibili","qq"].iter().map(|p| serde_json::json!({
+        "platform": p, "account": match *p { "netease" => wy, "qq" => qq, _ => false }
+    })).collect();
+    (StatusCode::OK, Json(serde_json::json!({
+        "ok": true, "service": "yieyu-music-rust-api", "protocol": "yieyu/v1",
+        "version": env!("CARGO_PKG_VERSION"), "uptime_seconds": app.started.elapsed().as_secs(),
+        "memory_mb": (rss_mb() * 10.0).round() / 10.0,
+        "today_resolves": today, "today_ok": today_ok,
+        "success_rate": if today > 0 { today_ok as f64 / today as f64 } else { 1.0 },
+        "platforms": platforms,
+    })))
+}
+
+#[derive(Deserialize)]
+struct NewKey { name: String, rate_per_minute: Option<u32>, expires_days: Option<i64> }
+
+async fn admin_keys_list(State(app): State<Arc<App>>, headers: HeaderMap) -> (StatusCode, Json<serde_json::Value>) {
+    if !app.master_ok(header_key(&headers)) { return admin_fail(); }
+    let keys = app.keys.lock().await;
+    (StatusCode::OK, Json(serde_json::json!({"ok":true,"keys":keys.iter().map(|k| serde_json::json!({
+        "id":k.id,"name":k.name,"rate_per_minute":k.rate_per_minute,"expires_at":k.expires_at,
+        "created_at":k.created_at,"revoked":k.revoked,"used_today":k.used_today})).collect::<Vec<_>>()})))
+}
+
+async fn admin_keys_create(State(app): State<Arc<App>>, headers: HeaderMap, Json(req): Json<NewKey>)
+    -> (StatusCode, Json<serde_json::Value>) {
+    if !app.master_ok(header_key(&headers)) { return admin_fail(); }
+    let plain = format!("yieyu_{}", rand_hex(24));
+    let now = now_secs();
+    let entry = ApiKey { id: rand_hex(6), name: req.name.clone(), hash: sha256_hex(plain.as_bytes()),
+        rate_per_minute: req.rate_per_minute.unwrap_or(30).clamp(1, 600),
+        expires_at: now + req.expires_days.unwrap_or(30).clamp(1, 3650) * 86400,
+        created_at: now, revoked: false, used_today: 0, used_day: now / 86400 };
+    let id = entry.id.clone();
+    let mut keys = app.keys.lock().await;
+    keys.push(entry);
+    save_keys(&keys);
+    (StatusCode::OK, Json(serde_json::json!({"ok":true,"id":id,"name":req.name,"key":plain,
+        "claim_qr": format!("yieyu://claim?key={plain}")})))
+}
+
+async fn admin_keys_revoke(State(app): State<Arc<App>>, headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>) -> (StatusCode, Json<serde_json::Value>) {
+    if !app.master_ok(header_key(&headers)) { return admin_fail(); }
+    let mut keys = app.keys.lock().await;
+    let mut hit = false;
+    for k in keys.iter_mut() { if k.id == id { k.revoked = true; hit = true; } }
+    save_keys(&keys);
+    (StatusCode::OK, Json(serde_json::json!({"ok":hit})))
+}
+
+async fn admin_logs(State(app): State<Arc<App>>, headers: HeaderMap) -> (StatusCode, Json<serde_json::Value>) {
+    if !app.master_ok(header_key(&headers)) { return admin_fail(); }
+    let logs = app.logs.lock().await;
+    (StatusCode::OK, Json(serde_json::json!({"ok":true,"logs":logs.iter().rev().take(100).collect::<Vec<_>>()})))
+}
+
+/// 真字节自测：六平台各一首免费歌，拿到链再 Range 拉 64KB 验字节。
+async fn admin_selftest(State(app): State<Arc<App>>, headers: HeaderMap) -> (StatusCode, Json<serde_json::Value>) {
+    if !app.master_ok(header_key(&headers)) { return admin_fail(); }
+    let cases: [(&str, &str, Option<i64>); 6] = [
+        ("netease", "3343236872", None), ("kuwo", "477212418", None),
+        ("kugou", "", None), ("migu", "", None),
+        ("bilibili", "BV1GJ411x7h7", None), ("qq", "001zgoLn3UZwoX", Some(263)),
+    ];
+    let mut out = Vec::new();
+    for (platform, id, dur) in cases {
+        if id.is_empty() {
+            out.push(serde_json::json!({"platform":platform,"ok":false,"note":"验收歌id待补","bytes":0,"ms":0}));
+            continue;
+        }
+        let t = Instant::now();
+        let (chain, _detail) = app.resolve(platform, id, "128k", dur).await;
+        let (ok, bytes, pulled) = match &chain {
+            Some(c) => {
+                let mut req = app.http.get(&c.url).header("Range", "bytes=0-65535").header("User-Agent", UA);
+                if platform == "bilibili" { req = req.header("Referer", "https://www.bilibili.com/"); }
+                let pulled = match req.send().await {
+                    Ok(r) => r.bytes().await.map(|b| b.len()).unwrap_or(0),
+                    Err(_) => 0,
+                };
+                (pulled > 0, c.size, pulled)
+            }
+            None => (false, 0, 0),
+        };
+        out.push(serde_json::json!({"platform":platform,"ok":ok,"bytes":bytes,"pulled":pulled,"ms":t.elapsed().as_millis() as u64}));
+    }
+    (StatusCode::OK, Json(serde_json::json!({"ok":true,"results":out})))
+}
+
 #[tokio::main]
 async fn main() {
     let app = Arc::new(App {
@@ -1351,6 +1552,10 @@ async fn main() {
         probe: Mutex::new(ProbeCache::default()),
         public_token: std::env::var("PUBLIC_TOKEN").ok().filter(|s| !s.is_empty()),
         rate: Mutex::new(HashMap::new()),
+        started: Instant::now(),
+        stats: Mutex::new(Stats::default()),
+        logs: Mutex::new(Vec::new()),
+        keys: Mutex::new(load_keys()),
         rate_per_minute: std::env::var("RATE_LIMIT_PER_MINUTE")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -1368,6 +1573,11 @@ async fn main() {
         .route("/yieyu/v1/accounts/qq/qr/check", post(qq_qr_check))
         .route("/yieyu/v1/accounts/qq/status", get(qq_auth_status))
         .route("/yieyu/v1/accounts/qq/qr/page", get(qq_qr_page))
+        .route("/yieyu/v1/admin/status", get(admin_status))
+        .route("/yieyu/v1/admin/selftest", post(admin_selftest))
+        .route("/yieyu/v1/admin/keys", get(admin_keys_list).post(admin_keys_create))
+        .route("/yieyu/v1/admin/keys/{id}/revoke", post(admin_keys_revoke))
+        .route("/yieyu/v1/admin/logs", get(admin_logs))
         .with_state(app);
     let addr = std::env::var("LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:18081".into());
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
@@ -1393,6 +1603,11 @@ mod tests {
             expi: 0,
             size: 10_000_000,
         }
+    }
+
+    #[test]
+    fn sha256_known() {
+        assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     }
 
     #[test]
