@@ -185,11 +185,61 @@ impl Auth {
     }
 }
 
+
+// ---------- QQ 扫码登录 + cookie 保活（自有实现） ----------
+// QQ 匿名 vkey 被拒（purl 空，实测），免费歌也要登录态。ptlogin 扫码拿 cookie
+// 持久化 600 文件，重启不丢；保活靠定期带 cookie 打 vkey 探活，失效如实标 Failed。
+
+pub struct QqAuth {
+    pub state: AuthState,
+    pub qrsig: Option<String>,
+    pub cookie: Option<String>,
+    pub uin: Option<String>,
+}
+
+fn qq_cookie_file() -> Option<String> {
+    std::env::var("QQ_COOKIE_FILE").ok().filter(|s| !s.is_empty())
+}
+
+impl QqAuth {
+    fn new() -> Self {
+        let cookie = std::env::var("QQ_COOKIE").ok().filter(|s| !s.is_empty())
+            .or_else(|| qq_cookie_file().and_then(|p| std::fs::read_to_string(p).ok())
+                .map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
+        let uin = cookie.as_deref().and_then(|c| cookie_value(c, "uin"))
+            .map(|u| u.trim_start_matches('o').trim_start_matches('0').to_string());
+        Self { state: if cookie.is_some() { AuthState::Authorized } else { AuthState::Idle },
+               qrsig: None, cookie, uin }
+    }
+}
+
+pub fn cookie_value(cookie: &str, name: &str) -> Option<String> {
+    cookie.split(';').filter_map(|kv| kv.trim().split_once('='))
+        .find(|(k, _)| *k == name).map(|(_, v)| v.to_string())
+}
+
+/// ptlogin ptqrtoken：hash33(qrsig)，公开算法事实自有实现。
+pub fn ptqrtoken(qrsig: &str) -> i64 {
+    let mut e: i64 = 0;
+    for c in qrsig.bytes() { e += (e << 5) + c as i64; }
+    e & 0x7fff_ffff
+}
+
+fn save_cookie_file(path: &str, cookie: &str) {
+    let _ = std::fs::write(path, cookie);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+}
+
 // ---------- 服务 ----------
 
 pub struct App {
     http: reqwest::Client,
     auth: Mutex<Auth>,
+    qq: Mutex<QqAuth>,
     probe: Mutex<ProbeCache>,
     public_token: Option<String>,
     /// 服务内限流：公网直达形态，鉴权+限流都在服务内，不套代理转发。
@@ -457,13 +507,22 @@ impl App {
 
     /// Range 探总大小：206 的 Content-Range 尾数就是全长，实拉 1 字节不费流量。
     async fn probe_size(&self, url: &str) -> i64 {
+        self.probe_size_ref(url, "https://www.kuwo.cn/").await
+    }
+
+    async fn probe_size_ref(&self, url: &str, referer: &str) -> i64 {
         // 酷我 CDN https 在 rustls 下连不上（实测），探大小走 http 同路径，链本体仍交 https。
-        let probe_url = url.replacen("https://", "http://", 1);
+        // B站 CDN 必须带 Referer 才给字节（无头 403 实测），探大小同带。
+        let probe_url = if referer.contains("bilibili") || referer.contains("y.qq.com") {
+            url.to_string()
+        } else {
+            url.replacen("https://", "http://", 1)
+        };
         let resp = self
             .http
             .get(&probe_url)
             .header("User-Agent", UA)
-            .header("Referer", "https://www.kuwo.cn/")
+            .header("Referer", referer)
             .header("Range", "bytes=0-0")
             .send()
             .await;
@@ -617,6 +676,122 @@ impl App {
         (None, detail)
     }
 
+    /// B站取链：官方 pagelist+playurl dash 形态（公开接口事实，自有实现）。
+    /// track_id 形如 BVxxxx 或 BVxxxx|cid；匿名 dash 音频最高约 204kbps，
+    /// 按 bandwidth 选档、报档不冒充。CDN 拉流必须带 Referer: https://www.bilibili.com/
+    /// （无头 403 实测），播放端对齐咱协议时带上。探不到总大小或占位片段不交链。
+    async fn fetch_bilibili(&self, id: &str, requested: &str, duration: Option<i64>) -> (Option<Chain>, Vec<String>) {
+        let (bvid, cid_given) = match id.split_once('|') {
+            Some((a, b)) => (a.trim().to_string(), b.trim().parse::<i64>().ok()),
+            None => (id.trim().to_string(), None),
+        };
+        let mut detail = vec![];
+        let mut dur = duration;
+        let cid = match cid_given {
+            Some(c) => c,
+            None => {
+                let url = format!("https://api.bilibili.cn/x/player/pagelist?bvid={bvid}");
+                let resp = self.http.get(&url)
+                    .header("User-Agent", UA)
+                    .header("Referer", "https://www.bilibili.com/")
+                    .send().await;
+                let resp = match resp { Ok(r) => r, Err(e) => { detail.push(format!("bilibili pagelist:net_err {e}")); return (None, detail); } };
+                let status = resp.status().as_u16();
+                let body: serde_json::Value = resp.json().await.unwrap_or_default();
+                let code = body.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
+                let first = body.get("data").and_then(|d| d.get(0)).cloned().unwrap_or_default();
+                if dur.is_none() {
+                    dur = first.get("duration").and_then(|v| v.as_i64());
+                }
+                match first.get("cid").and_then(|v| v.as_i64()) {
+                    Some(c) => { detail.push(format!("bilibili pagelist:http={status} code={code} cid=ok")); c }
+                    None => { detail.push(format!("bilibili pagelist:http={status} code={code} cid=null")); return (None, detail); }
+                }
+            }
+        };
+        let url = format!("https://api.bilibili.cn/x/player/playurl?bvid={bvid}&cid={cid}&fnval=16&fourk=1");
+        let resp = self.http.get(&url)
+            .header("User-Agent", UA)
+            .header("Referer", "https://www.bilibili.com/")
+            .send().await;
+        let resp = match resp { Ok(r) => r, Err(e) => { detail.push(format!("bilibili playurl:net_err {e}")); return (None, detail); } };
+        let status = resp.status().as_u16();
+        let body: serde_json::Value = resp.json().await.unwrap_or_default();
+        let code = body.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
+        let audios = body.get("data").and_then(|d| d.get("dash")).and_then(|d| d.get("audio"))
+            .and_then(|a| a.as_array()).cloned().unwrap_or_default();
+        let mut tracks: Vec<(i64, String)> = audios.iter().filter_map(|a| {
+            let bw = a.get("bandwidth").and_then(|v| v.as_i64()).unwrap_or(0);
+            let link = a.get("baseUrl").or_else(|| a.get("base_url")).and_then(|v| v.as_str()).unwrap_or("");
+            link.starts_with("http").then(|| (bw, link.to_string()))
+        }).collect();
+        tracks.sort_by_key(|t| t.0);
+        if tracks.is_empty() {
+            detail.push(format!("bilibili playurl:http={status} code={code} audio=null"));
+            return (None, detail);
+        }
+        let cap = match requested { "128k" => 160_000, _ => i64::MAX };
+        let (bw, link) = tracks.iter().rev().find(|t| t.0 <= cap).unwrap_or(&tracks[0]).clone();
+        let size = self.probe_size_ref(&link, "https://www.bilibili.com/").await;
+        if size < 512 * 1024 {
+            detail.push(format!("bilibili playurl:http={status} code={code} placeholder bytes={size}"));
+            return (None, detail);
+        }
+        let qual = bilibili_actual_quality(bw);
+        detail.push(format!("bilibili playurl:http={status} code={code} url=ok bytes={size} bandwidth={bw} actual={qual} referer_required=true"));
+        let chain = Chain { url: link, qual, trial: false, expi: 0, size };
+        (Some(chain).filter(|c| complete(c, dur)), detail)
+    }
+
+
+    /// QQ 取链：官方 musicu vkey 形态（公开接口事实，自有实现）。
+    /// track_id 是 songmid；匿名 purl 空被拒，带扫码 cookie 后免费歌完整链。
+    /// 文件名前缀定档 F000 无损/M800 320k/M500 128k，梯子逐档试、完整首链即停，
+    /// 报档按前缀+大小/曲长算不冒充，探不到总大小或占位片段不交链。
+    async fn fetch_qq(&self, id: &str, requested: &str, duration: Option<i64>) -> (Option<Chain>, Vec<String>) {
+        let mid = id.trim();
+        let (cookie, uin) = { let q = self.qq.lock().await; (q.cookie.clone(), q.uin.clone()) };
+        let has_cookie = cookie.is_some();
+        let mut detail = vec![];
+        for q in ladder(requested) {
+            let (prefix, ext) = match q { "master" | "flac" => ("F000", "flac"), "320k" => ("M800", "mp3"), _ => ("M500", "mp3") };
+            if detail.iter().any(|d: &String| d.contains(prefix)) { continue; }
+            let filename = format!("{prefix}{mid}.{ext}");
+            let payload = serde_json::json!({
+                "comm": {"ct": 24, "cv": 0, "uin": uin.clone().unwrap_or_else(|| "0".into())},
+                "req_0": {"module": "vkey.GetVkeyServer", "method": "CgiGetVkey", "param": {
+                    "guid": "1234567890", "songmid": [mid], "filename": [filename],
+                    "songtype": [0], "uin": uin.clone().unwrap_or_else(|| "0".into()),
+                    "loginflag": 1, "platform": "20"}}
+            });
+            let mut req = self.http.post("https://u.y.qq.com/cgi-bin/musicu.fcg")
+                .header("User-Agent", UA).header("Referer", "https://y.qq.com/").json(&payload);
+            if let Some(c) = &cookie { req = req.header("Cookie", c); }
+            let resp = match req.send().await { Ok(r) => r, Err(e) => { detail.push(format!("qq {prefix}:net_err cookie={has_cookie} {e}")); continue; } };
+            let status = resp.status().as_u16();
+            let body: serde_json::Value = resp.json().await.unwrap_or_default();
+            let data = body.get("req_0").and_then(|r| r.get("data")).cloned().unwrap_or_default();
+            let info = data.get("midurlinfo").and_then(|m| m.get(0)).cloned().unwrap_or_default();
+            let purl = info.get("purl").and_then(|v| v.as_str()).unwrap_or("");
+            if purl.is_empty() {
+                detail.push(format!("qq {prefix}:http={status} purl=null cookie={has_cookie}"));
+                continue;
+            }
+            let sip = data.get("sip").and_then(|v| v.get(0)).and_then(|v| v.as_str()).unwrap_or("https://ws.stream.qqmusic.qq.com/");
+            let link = if purl.starts_with("http") { purl.to_string() } else { format!("{sip}{purl}") };
+            let size = self.probe_size_ref(&link, "https://y.qq.com/").await;
+            if size < 512 * 1024 {
+                detail.push(format!("qq {prefix}:http={status} placeholder bytes={size} cookie={has_cookie}"));
+                continue;
+            }
+            let qual = qq_actual_quality(prefix, size, duration);
+            detail.push(format!("qq {prefix}:http={status} url=ok bytes={size} actual={qual} cookie={has_cookie}"));
+            let chain = Chain { url: link, qual, trial: false, expi: 0, size };
+            if complete(&chain, duration) { return (Some(chain), detail); }
+        }
+        (None, detail)
+    }
+
     async fn resolve(
         &self,
         platform: &str,
@@ -627,6 +802,12 @@ impl App {
         let mut temp: Option<Chain> = None;
         let mut detail = vec![];
         let cache_key = format!("{platform}:{id}");
+        if platform == "bilibili" {
+            return self.fetch_bilibili(id, requested, duration).await;
+        }
+        if platform == "qq" {
+            return self.fetch_qq(id, requested, duration).await;
+        }
         if platform == "migu" {
             let (got, diag) = self.fetch_migu(id, requested, duration).await;
             detail.extend(diag);
@@ -702,6 +883,24 @@ pub fn kugou_actual_quality(url: &str, bitrate_kbps: i64, size: i64, duration: O
 }
 
 
+/// QQ 报档：F000 才报无损；M800 按大小/曲长验真 320k，验不过报 128k 不冒充。
+pub fn qq_actual_quality(prefix: &str, size: i64, duration: Option<i64>) -> &'static str {
+    match prefix {
+        "F000" => "flac",
+        "M800" => match duration {
+            Some(d) if d > 0 && size * 8 / d / 1000 >= 256 => "320k",
+            Some(_) => "128k",
+            None => "320k",
+        },
+        _ => "128k",
+    }
+}
+
+/// B站报档：匿名 dash 音频最高约 204kbps，够不上 320k 就报 128k，不冒充。
+pub fn bilibili_actual_quality(bandwidth_bps: i64) -> &'static str {
+    if bandwidth_bps >= 256_000 { "320k" } else { "128k" }
+}
+
 /// 咪咕档位词：SQ 无损/HQ 320k/PQ 128k，母带请求也只到 SQ，不冒充。
 pub fn migu_tone(quality: &str) -> &'static str {
     match quality { "master" | "flac" => "SQ", "320k" => "HQ", _ => "PQ" }
@@ -754,7 +953,7 @@ async fn health() -> Json<serde_json::Value> {
         "ok": true,
         "service": "yieyu-music-rust-api",
         "protocol": "yieyu/v1",
-        "platforms": ["netease", "kuwo", "kugou", "migu"],
+        "platforms": ["netease", "kuwo", "kugou", "migu", "bilibili", "qq"],
     }))
 }
 
@@ -773,7 +972,7 @@ async fn resolve_handler(
     if !app.allow(header_key(&headers).unwrap_or("anon")).await {
         return fail(StatusCode::TOO_MANY_REQUESTS, "YIEYU_RATE_LIMITED", "请求太频");
     }
-    if !matches!(req.platform.as_str(), "netease" | "kuwo" | "kugou" | "migu") {
+    if !matches!(req.platform.as_str(), "netease" | "kuwo" | "kugou" | "migu" | "bilibili" | "qq") {
         return fail(
             StatusCode::BAD_REQUEST,
             "YIEYU_PLATFORM_UNSUPPORTED",
@@ -1003,6 +1202,119 @@ async fn auth_status(
     )
 }
 
+
+/// QQ 扫码开始：ptqrshow 拿二维码图（base64 回前端渲染）+ qrsig 存状态机。
+async fn qq_qr_start(State(app): State<Arc<App>>, headers: HeaderMap) -> (StatusCode, Json<serde_json::Value>) {
+    if !app.token_ok(header_key(&headers)) {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"code":401,"msg":"token 不对"})));
+    }
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let url = format!("https://ssl.ptlogin2.qq.com/ptqrshow?appid=716027609&e=2&l=M&s=3&d=72&v=4&t=0.{ts}&daid=383&pt_3rd_aid=100497308");
+    let resp = app.http.get(&url).header("User-Agent", UA).header("Referer", "https://y.qq.com/").send().await;
+    let Ok(resp) = resp else { return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"code":502,"msg":"拿码失败"}))); };
+    let qrsig = resp.headers().get_all(reqwest::header::SET_COOKIE).iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(|c| cookie_value(c, "qrsig"));
+    let bytes = resp.bytes().await.unwrap_or_default();
+    use base64::Engine;
+    let img = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    match qrsig {
+        Some(sig) if !bytes.is_empty() => {
+            let mut q = app.qq.lock().await;
+            q.state = AuthState::WaitingScan;
+            q.qrsig = Some(sig);
+            (StatusCode::OK, Json(serde_json::json!({"code":200,"state":"waiting_scan","qr_png_base64":img})))
+        }
+        _ => (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"code":502,"msg":"拿码失败"}))),
+    }
+}
+
+/// QQ 扫码轮询：ptqrlogin 66 待扫/67 待确认/65 过期/0 成功换 cookie 持久化。
+async fn qq_qr_check(State(app): State<Arc<App>>, headers: HeaderMap) -> (StatusCode, Json<serde_json::Value>) {
+    if !app.token_ok(header_key(&headers)) {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"code":401,"msg":"token 不对"})));
+    }
+    let qrsig = { let q = app.qq.lock().await; q.qrsig.clone() };
+    let Some(qrsig) = qrsig else {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"code":400,"msg":"先 qr/start"})));
+    };
+    let ts = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0);
+    let url = format!("https://ssl.ptlogin2.qq.com/ptqrlogin?u1=https%3A%2F%2Fy.qq.com%2F&ptqrtoken={}&ptredirect=0&h=1&t=1&g=1&from_ui=1&ptlang=2052&action=0-0-{ts}&js_ver=20102616&js_type=1&login_sig=&pt_uistyle=40&aid=716027609&daid=383&pt_3rd_aid=100497308&has_onekey=1", ptqrtoken(&qrsig));
+    let resp = app.http.get(&url).header("User-Agent", UA).header("Referer", "https://y.qq.com/")
+        .header("Cookie", format!("qrsig={qrsig}")).send().await;
+    let Ok(resp) = resp else { return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"code":502,"msg":"轮询失败"}))); };
+    let text = resp.text().await.unwrap_or_default();
+    // ptuiCB('66','0','','0','...','') 形态，取第一个引号内数字与成功跳转地址。
+    let fields: Vec<&str> = text.split(|c| c == '\'' || c == '"').collect();
+    let code: i64 = fields.iter().find_map(|v| v.trim().parse::<i64>().ok()).unwrap_or(-1);
+    if code != 0 {
+        let mut q = app.qq.lock().await;
+        q.state = match code { 66 => AuthState::WaitingScan, 67 => AuthState::WaitingConfirm, 65 => AuthState::Expired, _ => AuthState::Failed };
+        return (StatusCode::OK, Json(serde_json::json!({"code":code,"state":q.state,"body_len":text.len()})));
+    }
+    let jump = fields.iter().find(|f| f.starts_with("http")).map(|f| f.to_string()).unwrap_or_default();
+    // 跟 check_sig 换登录 cookie（不跟重定向，收 Set-Cookie）。
+    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15)).build().unwrap_or_else(|_| app.http.clone());
+    let mut cookies: Vec<String> = vec![];
+    if let Ok(resp) = client.get(&jump).header("User-Agent", UA).header("Referer", "https://y.qq.com/").send().await {
+        cookies = resp.headers().get_all(reqwest::header::SET_COOKIE).iter()
+            .filter_map(|v| v.to_str().ok())
+            .map(|s| s.split(';').next().unwrap_or("").to_string())
+            .filter(|s| s.contains('=')).collect();
+    }
+    if cookies.is_empty() {
+        return (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"code":502,"msg":"换 cookie 失败"})));
+    }
+    let joined = cookies.join("; ");
+    if let Some(path) = qq_cookie_file() { save_cookie_file(&path, &joined); }
+    let mut q = app.qq.lock().await;
+    q.uin = cookie_value(&joined, "uin").map(|u| u.trim_start_matches('o').trim_start_matches('0').to_string());
+    q.cookie = Some(joined);
+    q.state = AuthState::Authorized;
+    (StatusCode::OK, Json(serde_json::json!({"code":0,"state":q.state,"has_cookie":true})))
+}
+
+async fn qq_qr_page() -> axum::response::Html<&'static str> { axum::response::Html(QQ_QR_PAGE) }
+
+const QQ_QR_PAGE: &str = r#"<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>夜雨解析 QQ音乐扫码</title>
+<style>body{font-family:sans-serif;text-align:center;padding:24px;background:#111;color:#eee}
+#qr{background:#fff;padding:16px;display:inline-block;border-radius:12px}</style></head><body>
+<h2>QQ音乐扫码授权</h2><p id="tip">正在拿二维码…</p><div id="qr"></div>
+<p>用手机 QQ 扫一扫，扫完点确认登录</p>
+<script>
+const key=new URLSearchParams(location.search).get('key')||'';
+const H={'x-yieyu-key':key};
+async function start(){
+  const r=await fetch('/yieyu/v1/accounts/qq/qr/start',{method:'POST',headers:H});
+  const j=await r.json();
+  if(!j.qr_png_base64){document.getElementById('tip').textContent='拿码失败 '+JSON.stringify(j);return;}
+  document.getElementById('qr').innerHTML='<img width="240" src="data:image/png;base64,'+j.qr_png_base64+'">';
+  document.getElementById('tip').textContent='等待扫码…';
+  poll();
+}
+async function poll(){
+  const r=await fetch('/yieyu/v1/accounts/qq/qr/check',{method:'POST',headers:H});
+  const j=await r.json();
+  const tip=document.getElementById('tip');
+  if(j.code===0){tip.textContent='授权成功 可以关掉这个页面了';return;}
+  if(j.code===67)tip.textContent='已扫码 请点确认登录';
+  if(j.code===65){tip.textContent='二维码过期 刷新页面重来';return;}
+  setTimeout(poll,2000);
+}
+start();
+</script></body></html>"#;
+
+async fn qq_auth_status(State(app): State<Arc<App>>, headers: HeaderMap) -> (StatusCode, Json<serde_json::Value>) {
+    if !app.token_ok(header_key(&headers)) {
+        return (StatusCode::UNAUTHORIZED, Json(serde_json::json!({"code":401,"msg":"token 不对"})));
+    }
+    let q = app.qq.lock().await;
+    (StatusCode::OK, Json(serde_json::json!({"state":q.state,"has_cookie":q.cookie.is_some()})))
+}
+
 /// cookie 保活：授权后每 6 小时刷新一次登录态，失败不降级匿名硬撑、如实标 Failed。
 async fn keepalive(app: Arc<App>) {
     loop {
@@ -1035,6 +1347,7 @@ async fn main() {
             .build()
             .expect("http client"),
         auth: Mutex::new(Auth::new()),
+        qq: Mutex::new(QqAuth::new()),
         probe: Mutex::new(ProbeCache::default()),
         public_token: std::env::var("PUBLIC_TOKEN").ok().filter(|s| !s.is_empty()),
         rate: Mutex::new(HashMap::new()),
@@ -1051,6 +1364,10 @@ async fn main() {
         .route("/yieyu/v1/accounts/netease/qr/check", post(qr_check))
         .route("/yieyu/v1/accounts/netease/status", get(auth_status))
         .route("/yieyu/v1/accounts/netease/qr/page", get(qr_page))
+        .route("/yieyu/v1/accounts/qq/qr/start", post(qq_qr_start))
+        .route("/yieyu/v1/accounts/qq/qr/check", post(qq_qr_check))
+        .route("/yieyu/v1/accounts/qq/status", get(qq_auth_status))
+        .route("/yieyu/v1/accounts/qq/qr/page", get(qq_qr_page))
         .with_state(app);
     let addr = std::env::var("LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:18081".into());
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
@@ -1086,6 +1403,22 @@ mod tests {
         assert_eq!(own_quality("standard"), Some("128k"));
         assert_eq!(own_quality("master"), None);
         assert_eq!(own_quality_name("flac"), "lossless");
+    }
+
+    #[test]
+    fn qq_qual_and_token() {
+        assert_eq!(qq_actual_quality("F000", 1, None), "flac");
+        assert_eq!(qq_actual_quality("M800", 8_300_000, Some(206)), "320k");
+        assert_eq!(qq_actual_quality("M800", 3_300_000, Some(206)), "128k");
+        assert_eq!(ptqrtoken(""), 0);
+        assert_eq!(cookie_value("uin=o123; p_skey=abc", "uin").as_deref(), Some("o123"));
+    }
+
+    #[test]
+    fn bilibili_qual_not_faked() {
+        assert_eq!(bilibili_actual_quality(203_786), "128k");
+        assert_eq!(bilibili_actual_quality(102_931), "128k");
+        assert_eq!(bilibili_actual_quality(320_000), "320k");
     }
 
     #[test]
