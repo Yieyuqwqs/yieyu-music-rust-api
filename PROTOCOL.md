@@ -7,11 +7,11 @@
 
 ## 健康检查
 `GET /yieyu/v1/health`
-响应：`{"ok":true,"service":"yieyu-music-rust-api","protocol":"yieyu/v1","platforms":["netease","kuwo","kugou"]}`
+响应：`{"ok":true,"service":"yieyu-music-rust-api","protocol":"yieyu/v1","platforms":["netease","kuwo","kugou","migu"]}`
 
 ## 解析
 `POST /yieyu/v1/resolve`
-请求体：`{"platform":"netease|kuwo|kugou","track_id":"26598946","quality":"studio","duration_seconds":328}`
+请求体：`{"platform":"netease|kuwo|kugou|migu","track_id":"26598946","quality":"studio","duration_seconds":328}`
 
 音质词（自有）：`studio` 母带 / `lossless` 无损 / `high` 高品 / `standard` 标准。
 梯子 studio→lossless→high→standard，完整首链即停，试听链只兜底。报档按真实档，不冒充。
@@ -32,3 +32,4 @@
 - `netease` 网易云：weapi 加密形态，扫码授权后付费歌完整链。
 - `kuwo` 酷我：官方 anti.s 形态，匿名完整链；探不到总大小或占位片段（<512KB）不交链，报档按大小/曲长算真实码率。
 - `kugou` 酷狗：官方 getdata 形态，track_id 形如 `hash|album_id`，hash 本身定档；getdata 被风控时退 playInfo 免费档，报档按 bitrate/大小算，探不到总大小或占位片段（<512KB）不交链。
+- `migu` 咪咕：官方 pc/listen 形态，track_id 形如 `copyrightId|contentId`，toneFlag SQ 无损/HQ 320k/PQ 128k 梯子，探不到总大小或占位片段（<512KB）不交链，报档按大小/曲长算。
