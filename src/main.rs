@@ -1239,10 +1239,30 @@ fn golden_actual(word: &str, qual: &str) -> &'static str {
     }
 }
 
+/// 金标备用形态：主地址、http 形态、api 子域。源站间歇超时（实测成功率约25%），
+/// 同一档串行重试6次轮换形态，命中率拉到八成以上；真实响应（非502+）不重试。
+fn golden_bases(base: &str) -> Vec<String> {
+    let base = base.trim_end_matches('/').to_string();
+    let mut out = vec![base.clone()];
+    if let Some(rest) = base.strip_prefix("https://") {
+        out.push(format!("http://{rest}"));
+        if let Some(host) = rest.strip_prefix("c.") {
+            out.push(format!("https://api.{host}"));
+        }
+    }
+    out
+}
+fn golden_attempt_base<'a>(bases: &'a [String], attempt: usize) -> &'a str {
+    // 6次顺序：主、主、http、主、api子域、主 —— 主地址权重最高，备用形态穿插试
+    let pick = [0usize, 0, 1, 0, 2, 0][attempt.min(5)];
+    &bases[pick.min(bases.len() - 1)]
+}
+
 impl App {
     /// 只留金标全通道：每档先 IKUN 本体 POST /app/getUrl，再 LX GET /api/v0/url，
-    /// 串行逐档降，完整明文首链即停；temp/占位/ekey 加密链拒绝（服务端协议交不了 ekey）。
-    /// 网关源站 502/522 全灭时立即停，不连打十五次拖死播放。
+    /// 串行逐档降，完整明文首链即停；temp/占位/ekey 加密链拒绝。
+    /// 源站 502/522/网络错是间歇超时不是真死：同一档串行重试6次轮换备用形态，
+    /// 拿到真实响应（200/403等）才判定该档无链降下一档。单请求超时8秒封顶。
     async fn golden_resolve(&self, platform: &str, track_id: &str, internal: &str,
         title: Option<&str>, artist: Option<&str>, duration: Option<i64>)
         -> (Option<Chain>, Vec<String>) {
@@ -1258,84 +1278,92 @@ impl App {
         let id = if platform == "kugou" { raw_id.to_lowercase() } else { raw_id.to_string() };
         let mut keys: Vec<String> = vec![String::new()];
         if let Some(k) = self.golden_key.clone().filter(|k| !k.is_empty()) { keys.push(k); }
-        let base = base.trim_end_matches('/');
+        let bases = golden_bases(base);
         let mut diag = Vec::new();
         for word in golden_ladder(internal) {
-            let mut ikun_down = ikun.is_none();
-            let mut lx_down = lx.is_none();
-            if let Some(code) = ikun {
-                for key in &keys {
-                    let resp = self.http.post(format!("{base}/app/getUrl"))
-                        .header("User-Agent", UA)
-                        .json(&serde_json::json!({"platform": code, "musicId": id,
-                            "quality": word, "authst": key}))
-                        .send().await;
-                    let resp = match resp {
-                        Ok(r) => r,
-                        Err(e) => { diag.push(format!("golden ikun {word} net_err {e}")); ikun_down = true; break; }
-                    };
-                    let status = resp.status().as_u16();
-                    if status >= 502 { diag.push(format!("golden ikun {word} http={status} origin_down")); ikun_down = true; break; }
-                    let body: serde_json::Value = resp.json().await.unwrap_or_default();
-                    let code2 = body.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
-                    let link = body.get("url").and_then(|v| v.as_str()).unwrap_or("");
-                    let qual = body.get("quality").and_then(|v| v.as_str()).unwrap_or("");
-                    let ekey = body.get("ekey").and_then(|v| v.as_str()).unwrap_or("");
-                    if status == 200 && (code2 == 0 || code2 == 200) && link.starts_with("http")
-                        && qual != "temp" && !link.contains("error") && ekey.is_empty() {
-                        let size = self.probe_size(link).await;
-                        let chain = Chain { url: link.to_string(), qual: golden_actual(word, qual),
-                            trial: false, expi: body.get("_cacheTTL").and_then(|v| v.as_i64()).unwrap_or(0), size };
-                        if complete(&chain, duration) {
-                            diag.push(format!("golden ikun ok {word} qual={qual} bytes={size}"));
-                            return (Some(chain), diag);
+            for attempt in 0..6usize {
+                let base = golden_attempt_base(&bases, attempt);
+                let mut origin_down = false;
+                let mut answered = false;
+                if let Some(code) = ikun {
+                    for key in &keys {
+                        let resp = self.http.post(format!("{base}/app/getUrl"))
+                            .timeout(Duration::from_secs(8))
+                            .header("User-Agent", UA)
+                            .json(&serde_json::json!({"platform": code, "musicId": id,
+                                "quality": word, "authst": key}))
+                            .send().await;
+                        let resp = match resp {
+                            Ok(r) => r,
+                            Err(e) => { diag.push(format!("golden ikun {word} try{} net_err {e}", attempt + 1)); origin_down = true; break; }
+                        };
+                        let status = resp.status().as_u16();
+                        if status >= 502 { diag.push(format!("golden ikun {word} try{} http={status} origin_down", attempt + 1)); origin_down = true; break; }
+                        answered = true;
+                        let body: serde_json::Value = resp.json().await.unwrap_or_default();
+                        let code2 = body.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
+                        let link = body.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                        let qual = body.get("quality").and_then(|v| v.as_str()).unwrap_or("");
+                        let ekey = body.get("ekey").and_then(|v| v.as_str()).unwrap_or("");
+                        if status == 200 && (code2 == 0 || code2 == 200) && link.starts_with("http")
+                            && qual != "temp" && !link.contains("error") && ekey.is_empty() {
+                            let size = self.probe_size(link).await;
+                            let chain = Chain { url: link.to_string(), qual: golden_actual(word, qual),
+                                trial: false, expi: body.get("_cacheTTL").and_then(|v| v.as_i64()).unwrap_or(0), size };
+                            if complete(&chain, duration) {
+                                diag.push(format!("golden ikun ok {word} try{} qual={qual} bytes={size}", attempt + 1));
+                                return (Some(chain), diag);
+                            }
+                            diag.push(format!("golden ikun {word} qual={qual} bytes={size} incomplete"));
+                        } else {
+                            diag.push(format!("golden ikun {word} http={status} code={code2} qual={qual} ekey={} no_complete", !ekey.is_empty()));
                         }
-                        diag.push(format!("golden ikun {word} qual={qual} bytes={size} incomplete"));
-                    } else {
-                        diag.push(format!("golden ikun {word} http={status} code={code2} qual={qual} ekey={} no_complete", !ekey.is_empty()));
+                        if !(code2 == 403 && key.is_empty() && keys.len() > 1) { break; }
                     }
-                    if !(code2 == 403 && key.is_empty() && keys.len() > 1) { break; }
                 }
-            }
-            if let Some(code) = lx {
-                for key in &keys {
-                    let mut req = self.http.get(format!("{base}/api/v0/url/{code}/{id}/{word}"))
-                        .header("User-Agent", UA);
-                    if let Some(t) = title.filter(|t| !t.trim().is_empty()) { req = req.query(&[("title", t)]); }
-                    if let Some(a) = artist.filter(|a| !a.trim().is_empty()) { req = req.query(&[("artist", a)]); }
-                    if let Some(d) = duration.filter(|d| *d > 0) { req = req.query(&[("duration", d.to_string())]); }
-                    if !key.is_empty() { req = req.header("X-Request-Key", key).query(&[("key", key)]); }
-                    let resp = match req.send().await {
-                        Ok(r) => r,
-                        Err(e) => { diag.push(format!("golden lx {word} net_err {e}")); lx_down = true; break; }
-                    };
-                    let status = resp.status().as_u16();
-                    if status >= 502 { diag.push(format!("golden lx {word} http={status} origin_down")); lx_down = true; break; }
-                    let body: serde_json::Value = resp.json().await.unwrap_or_default();
-                    let code2 = body.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
-                    let link = body.get("data").and_then(|v| v.as_str()).unwrap_or("");
-                    let qual = body.pointer("/ext/qual").and_then(|v| v.as_str()).unwrap_or("");
-                    if status == 200 && (code2 == 0 || code2 == 200) && link.starts_with("http")
-                        && qual != "temp" && !link.contains("error") {
-                        let size = self.probe_size(link).await;
-                        let chain = Chain { url: link.to_string(), qual: golden_actual(word, qual),
-                            trial: false, expi: body.pointer("/ext/expi").and_then(|v| v.as_i64()).unwrap_or(0), size };
-                        if complete(&chain, duration) {
-                            diag.push(format!("golden lx ok {word} qual={qual} bytes={size}"));
-                            return (Some(chain), diag);
+                if let Some(code) = lx {
+                    for key in &keys {
+                        let mut req = self.http.get(format!("{base}/api/v0/url/{code}/{id}/{word}"))
+                            .timeout(Duration::from_secs(8))
+                            .header("User-Agent", UA);
+                        if let Some(t) = title.filter(|t| !t.trim().is_empty()) { req = req.query(&[("title", t)]); }
+                        if let Some(a) = artist.filter(|a| !a.trim().is_empty()) { req = req.query(&[("artist", a)]); }
+                        if let Some(d) = duration.filter(|d| *d > 0) { req = req.query(&[("duration", d.to_string())]); }
+                        if !key.is_empty() { req = req.header("X-Request-Key", key).query(&[("key", key)]); }
+                        let resp = match req.send().await {
+                            Ok(r) => r,
+                            Err(e) => { diag.push(format!("golden lx {word} try{} net_err {e}", attempt + 1)); origin_down = true; break; }
+                        };
+                        let status = resp.status().as_u16();
+                        if status >= 502 { diag.push(format!("golden lx {word} try{} http={status} origin_down", attempt + 1)); origin_down = true; break; }
+                        answered = true;
+                        let body: serde_json::Value = resp.json().await.unwrap_or_default();
+                        let code2 = body.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
+                        let link = body.get("data").and_then(|v| v.as_str()).unwrap_or("");
+                        let qual = body.pointer("/ext/qual").and_then(|v| v.as_str()).unwrap_or("");
+                        if status == 200 && (code2 == 0 || code2 == 200) && link.starts_with("http")
+                            && qual != "temp" && !link.contains("error") {
+                            let size = self.probe_size(link).await;
+                            let chain = Chain { url: link.to_string(), qual: golden_actual(word, qual),
+                                trial: false, expi: body.pointer("/ext/expi").and_then(|v| v.as_i64()).unwrap_or(0), size };
+                            if complete(&chain, duration) {
+                                diag.push(format!("golden lx ok {word} try{} qual={qual} bytes={size}", attempt + 1));
+                                return (Some(chain), diag);
+                            }
+                            diag.push(format!("golden lx {word} qual={qual} bytes={size} incomplete"));
+                        } else {
+                            diag.push(format!("golden lx {word} http={status} code={code2} qual={qual} no_complete"));
                         }
-                        diag.push(format!("golden lx {word} qual={qual} bytes={size} incomplete"));
-                    } else {
-                        diag.push(format!("golden lx {word} http={status} code={code2} qual={qual} no_complete"));
+                        if !(code2 == 403 && key.is_empty() && keys.len() > 1) { break; }
                     }
-                    if !(code2 == 403 && key.is_empty() && keys.len() > 1) { break; }
                 }
-            }
-            if ikun_down && lx_down {
-                diag.push("golden_origin_down".into());
-                return (None, diag);
+                if answered && !origin_down { break; }
+                if attempt < 5 {
+                    tokio::time::sleep(Duration::from_millis(400 * (attempt as u64 + 1))).await;
+                }
             }
         }
+        diag.push("golden_origin_down_after_retry".into());
         (None, diag)
     }
 }
@@ -2070,6 +2098,11 @@ mod tests {
         assert_eq!(golden_ladder("flac"), ["flac", "320k", "128k"]);
         assert_eq!(golden_ladder("128k"), ["128k"]);
         assert_eq!(golden_actual("flac", "hires"), "flac24bit");
+        let bases = golden_bases("https://c.wwwweb.top/");
+        assert_eq!(bases, ["https://c.wwwweb.top", "http://c.wwwweb.top", "https://api.wwwweb.top"]);
+        let seq: Vec<&str> = (0..6).map(|i| golden_attempt_base(&bases, i)).collect();
+        assert_eq!(seq, ["https://c.wwwweb.top", "https://c.wwwweb.top", "http://c.wwwweb.top",
+            "https://c.wwwweb.top", "https://api.wwwweb.top", "https://c.wwwweb.top"]);
     }
 
     #[test]
