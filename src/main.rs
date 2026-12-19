@@ -1154,13 +1154,18 @@ pub fn same_song(
     title: &str, artist: &str, duration: Option<i64>,
     name: &str, singer: &str, dur: Option<i64>,
 ) -> bool {
-    // 版本词不一致直接拒：原曲不要 Live/现场/伴奏/翻唱版，反之亦然。
+    // 版本词不一致直接拒：原曲不要 Live/DJ/串烧/伴奏/翻唱版，反之亦然。
+    // DJ 单独出现也算（旧版只认 dj版，漏了 (DJ)/DJ舞曲/串烧等形态）。
     let version = |s: &str| {
         let l = s.to_lowercase();
-        ["live", "现场", "演唱会", "伴奏", "remix", "翻唱", "cover", "dj版", "降半音"]
+        ["live", "现场", "演唱会", "伴奏", "remix", "翻唱", "cover", "dj", "串烧",
+         "夜店", "慢摇", "车载", "重低音", "电音", "混音", "加速版", "减速版",
+         "变速", "降半音", "抖音", "舞曲", "酒吧", "蹦迪", "8d环绕"]
             .iter().filter(|w| l.contains(**w)).count()
     };
     if version(title) != version(name) { return false; }
+    // 歌手栏挂 DJ 名的也是 DJ 版，原曲歌手不是 DJ 就拒。
+    if version(artist) == 0 && version(singer) > 0 { return false; }
     let base = |s: &str| norm(s.split(['(', '（']).next().unwrap_or(s));
     let (t, n) = (base(title), base(name));
     if t.is_empty() || n.is_empty() || !(t.contains(&n) || n.contains(&t)) { return false; }
@@ -1201,7 +1206,7 @@ async fn health() -> Json<serde_json::Value> {
         "ok": true,
         "service": "yieyu-music-rust-api",
         "protocol": "yieyu/v1",
-        "platforms": ["netease", "kuwo", "kugou", "migu", "qq"],
+        "platforms": ["netease", "kuwo", "kugou", "migu", "bilibili", "qq"],
     }))
 }
 
@@ -1214,7 +1219,7 @@ fn stream_headers(url: &str) -> std::collections::HashMap<String, String> {
 }
 
 /// 金标网关平台码：IKUN 本体 wyy/qq/kugou/kuwo，LX 形态 wy/tx/kg/kw/mg。
-/// B站金标无通道，旧自有/跨源解析已踢，不再兜底冒充原版。
+/// 金标全套第一；金标无通道的咪咕/B站走自有原平台，跨源最后兜底不冒充原版。
 fn golden_code(platform: &str) -> Option<&'static str> {
     match platform {
         "netease" => Some("wy"),
@@ -2320,6 +2325,10 @@ mod tests {
         assert!(!same_song("山丘", "李宗盛", Some(438), "山丘", "李宗盛", Some(224)));
         assert!(!same_song("我不难过", "孙燕姿", Some(272), "我不难过 (cover: 孙燕姿)", "刘慧", Some(330)));
         assert!(!same_song("山丘", "李宗盛", Some(406), "山丘 (Live)", "李宗盛", Some(405)));
+        assert!(!same_song("山丘", "李宗盛", Some(406), "山丘 (DJ)", "李宗盛", Some(405)));
+        assert!(!same_song("山丘", "李宗盛", Some(406), "山丘DJ舞曲串烧", "李宗盛", Some(405)));
+        assert!(!same_song("山丘", "李宗盛", Some(406), "山丘", "DJ小明", Some(405)));
+        assert!(!same_song("成都", "赵雷", Some(328), "成都 (夜店慢摇版)", "赵雷", Some(327)));
         assert!(same_song("山丘", "李宗盛", None, "山丘", "李宗盛", Some(224)));
         assert_eq!(extract_fields("{'NAME':'山丘'},{'NAME':'成都'}", "'NAME':'"), vec!["山丘", "成都"]);
         assert_eq!(classify(&["master:fee=1 url=null".into()]), "paid_rights");
