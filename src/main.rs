@@ -270,6 +270,9 @@ pub struct App {
     public_token: Option<String>,
     /// 软件内置公开密钥：只放行解析，不放行管理/扫码（主密钥仍唯一）。
     app_token: Option<String>,
+    /// 金标网关上游（LX 协议）：原平台没完整链时走它取链，地址/卡密只存服务器配置。
+    golden_base: Option<String>,
+    golden_key: Option<String>,
     /// 服务内限流：公网直达形态，鉴权+限流都在服务内，不套代理转发。
     rate: Mutex<HashMap<String, (Instant, u32)>>,
     rate_per_minute: u32,
@@ -1196,6 +1199,63 @@ fn stream_headers(url: &str) -> std::collections::HashMap<String, String> {
     h
 }
 
+/// 金标网关平台码（LX 协议 wy/mg/kw/kg，无 QQ/B站）。
+fn golden_code(platform: &str) -> Option<&'static str> {
+    match platform {
+        "netease" => Some("wy"),
+        "migu" => Some("mg"),
+        "kuwo" => Some("kw"),
+        "kugou" => Some("kg"),
+        _ => None,
+    }
+}
+fn golden_word(internal: &str) -> &'static str {
+    match internal {
+        "master" => "flac24bit",
+        "flac" => "flac",
+        "320k" => "320k",
+        _ => "128k",
+    }
+}
+
+impl App {
+    /// 金标网关上游取链：GET /api/v0/url/{code}/{id}/{word}?key=卡密，完整链才交。
+    async fn golden_resolve(&self, platform: &str, track_id: &str, internal: &str)
+        -> (Option<Chain>, Vec<String>) {
+        let (Some(base), Some(key), Some(code)) =
+            (self.golden_base.as_deref(), self.golden_key.as_deref(), golden_code(platform))
+        else {
+            return (None, vec!["golden not_configured".into()]);
+        };
+        let id = track_id.split('|').next().unwrap_or(track_id);
+        let url = format!("{}/api/v0/url/{code}/{}/{}",
+            base.trim_end_matches('/'), id, golden_word(internal));
+        let resp = self.http.get(&url).query(&[("key", key)])
+            .header("User-Agent", UA).send().await;
+        let resp = match resp {
+            Ok(r) => r,
+            Err(e) => return (None, vec![format!("golden net_err {e}")]),
+        };
+        let status = resp.status().as_u16();
+        let body: serde_json::Value = resp.json().await.unwrap_or_default();
+        let code2 = body.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
+        let link = body.get("data").and_then(|v| v.as_str()).unwrap_or("");
+        let qual = body.pointer("/ext/qual").and_then(|v| v.as_str()).unwrap_or("");
+        if status != 200 || !(code2 == 0 || code2 == 200) || !link.starts_with("http")
+            || qual == "temp" || link.contains("error") {
+            return (None, vec![format!("golden http={status} code={code2} qual={qual} no_complete")]);
+        }
+        let size = self.probe_size(link).await;
+        let expi = body.pointer("/ext/expi").and_then(|v| v.as_i64()).unwrap_or(0);
+        (Some(Chain { url: link.to_string(), qual: internal_static(internal),
+            trial: false, expi, size }),
+         vec![format!("golden ok qual={qual} bytes={size}")])
+    }
+}
+fn internal_static(internal: &str) -> &'static str {
+    match internal { "master" => "master", "flac" => "flac", "320k" => "320k", _ => "128k" }
+}
+
 fn header_key(headers: &HeaderMap) -> Option<&str> {
     headers.get("x-yieyu-key").and_then(|v| v.to_str().ok())
 }
@@ -1227,7 +1287,14 @@ async fn resolve_handler(
     };
     let t0 = Instant::now();
     let (mut resolved, mut detail) = app.resolve(&req.platform, &req.track_id, internal, req.duration_seconds).await;
-    // 原平台没完整链（付费/QQ匿名/风控/试听）且带了歌名歌手：跨源补链，完整链优先于试听。
+    // 原平台没完整链先走金标网关上游（原版优先），网关也没链最后才跨源兜底。
+    if resolved.as_ref().is_none_or(|c| c.trial || !complete(c, req.duration_seconds)) {
+        let (golden, gdiag) = app.golden_resolve(&req.platform, &req.track_id, internal).await;
+        detail.extend(gdiag);
+        if let Some(g) = golden.filter(|c| complete(c, req.duration_seconds)) {
+            resolved = Some(g);
+        }
+    }
     let need_cross = resolved.as_ref().is_none_or(|c| c.trial || !complete(c, req.duration_seconds));
     if need_cross {
         if let (Some(title), Some(artist)) = (req.title.as_deref(), req.artist.as_deref()) {
@@ -1850,6 +1917,8 @@ async fn main() {
         probe: Mutex::new(ProbeCache::default()),
         public_token: std::env::var("PUBLIC_TOKEN").ok().filter(|s| !s.is_empty()),
         app_token: std::env::var("APP_TOKEN").ok().filter(|s| !s.is_empty()),
+        golden_base: std::env::var("GOLDEN_GATEWAY_BASE").ok().filter(|s| !s.is_empty()),
+        golden_key: std::env::var("GOLDEN_GATEWAY_KEY").ok().filter(|s| !s.is_empty()),
         rate: Mutex::new(HashMap::new()),
         started: Instant::now(),
         stats: Mutex::new(Stats::default()),
@@ -1918,6 +1987,15 @@ mod tests {
         assert_eq!(own_quality("standard"), Some("128k"));
         assert_eq!(own_quality("master"), None);
         assert_eq!(own_quality_name("flac"), "lossless");
+    }
+
+    #[test]
+    fn golden_gateway_mapping() {
+        assert_eq!(golden_code("netease"), Some("wy"));
+        assert_eq!(golden_code("kugou"), Some("kg"));
+        assert_eq!(golden_code("qq"), None);
+        assert_eq!(golden_word("master"), "flac24bit");
+        assert_eq!(golden_word("128k"), "128k");
     }
 
     #[test]
