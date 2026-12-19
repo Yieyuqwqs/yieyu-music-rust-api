@@ -21,6 +21,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.google.zxing.BarcodeFormat
@@ -89,6 +90,9 @@ fun Panel() {
     var newKeyName by remember { mutableStateOf("") }
     var claimQr by remember { mutableStateOf<String?>(null) }
     var confirm by remember { mutableStateOf<String?>(null) }
+    var cookiePlatform by remember { mutableStateOf("netease") }
+    var cookieText by remember { mutableStateOf("") }
+    var cookieStatus by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
     val controlBase = server.replace(":18083", ":18084")
 
@@ -135,15 +139,40 @@ fun Panel() {
                 }
             }
             Glass("六平台") { Text(platforms.ifEmpty { "刷新后显示" }, color = Color.White) }
-            Glass("扫码授权") {
+            Glass("账号Cookie") {
+                Text("只填自己账号的cookie 服务端600文件保存 不回显", color = Color.White.copy(alpha = 0.7f))
+                listOf(listOf("netease" to "网易云", "kuwo" to "酷我", "kugou" to "酷狗"),
+                       listOf("migu" to "咪咕", "bilibili" to "B站", "qq" to "QQ")).forEach { row ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        row.forEach { (id, label) ->
+                            Button(onClick = { cookiePlatform = id },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = if (cookiePlatform == id) Color(0xFF2E7D32) else Color.White.copy(alpha = 0.25f))
+                            ) { Text(label) }
+                        }
+                    }
+                }
+                OutlinedTextField(cookieText, { cookieText = it }, label = { Text("$cookiePlatform cookie") },
+                    visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth())
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(onClick = {
-                        ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("$server/yieyu/v1/accounts/netease/qr/page?key=$key")))
-                    }) { Text("网易云扫码") }
+                        scope.launch {
+                            val r = call(server, "/yieyu/v1/admin/cookies", key, "POST",
+                                JSONObject().put("platform", cookiePlatform).put("cookie", cookieText.trim()).toString())
+                            cookieStatus = if (r.optBoolean("ok")) "$cookiePlatform 已保存" else "保存失败 主密钥或平台不对"
+                            cookieText = ""; refresh()
+                        }
+                    }) { Text("保存Cookie") }
                     Button(onClick = {
-                        ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("$server/yieyu/v1/accounts/qq/qr/page?key=$key")))
-                    }) { Text("QQ扫码") }
+                        scope.launch {
+                            val r = call(server, "/yieyu/v1/admin/cookies", key, "POST",
+                                JSONObject().put("platform", cookiePlatform).put("cookie", "").toString())
+                            cookieStatus = if (r.optBoolean("ok")) "$cookiePlatform 已清除" else "清除失败"
+                            cookieText = ""; refresh()
+                        }
+                    }, colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFB3261E))) { Text("清除") }
                 }
+                if (cookieStatus.isNotEmpty()) Text(cookieStatus, color = Color.White)
             }
             Glass("密钥分发") {
                 Text(keysText, color = Color.White)
