@@ -234,6 +234,20 @@ fn save_cookie_file(path: &str, cookie: &str) {
     }
 }
 
+// ---------- 金标 CDK(authst) 填一次永久用 ----------
+// 夜雨自己的 CDK：环境变量 GOLDEN_GATEWAY_KEY 优先，其次 GOLDEN_CDK_FILE 文件，
+// 缺省 /opt/yieyu-music-rust-api/golden_cdk.txt（600）。填入页/admin 接口落同一文件，
+// 重启自动加载，值永不进日志/响应，只回 has_cdk。
+fn golden_cdk_file() -> String {
+    std::env::var("GOLDEN_CDK_FILE").ok().filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/opt/yieyu-music-rust-api/golden_cdk.txt".to_string())
+}
+fn load_golden_cdk() -> Option<String> {
+    std::env::var("GOLDEN_GATEWAY_KEY").ok().filter(|s| !s.is_empty())
+        .or_else(|| std::fs::read_to_string(golden_cdk_file()).ok()
+            .map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+}
+
 // ---------- 配置文件注入 cookie（对齐金标网关机制，不扫码） ----------
 // 服务端配置位挂自有账号 cookie：环境变量 {XX}_COOKIE 优先，其次
 // {XX}_COOKIE_FILE 文件，缺省 /opt/yieyu-music-rust-api/{platform}_cookie.txt（600）。
@@ -272,7 +286,7 @@ pub struct App {
     app_token: Option<String>,
     /// 金标网关上游（LX 协议）：原平台没完整链时走它取链，地址/卡密只存服务器配置。
     golden_base: Option<String>,
-    golden_key: Option<String>,
+    golden_key: Mutex<Option<String>>,
     /// 服务内限流：公网直达形态，鉴权+限流都在服务内，不套代理转发。
     rate: Mutex<HashMap<String, (Instant, u32)>>,
     rate_per_minute: u32,
@@ -1276,8 +1290,11 @@ impl App {
         }
         let raw_id = track_id.split('|').next().unwrap_or(track_id);
         let id = if platform == "kugou" { raw_id.to_lowercase() } else { raw_id.to_string() };
-        let mut keys: Vec<Option<String>> = vec![None, Some(String::new())];
-        if let Some(k) = self.golden_key.clone().filter(|k| !k.is_empty()) { keys.push(Some(k)); }
+        // 已填 CDK 放第一位先试，不过再试空形态，不浪费 403 往返。
+        let mut keys: Vec<Option<String>> = Vec::new();
+        if let Some(k) = self.golden_key.lock().await.clone().filter(|k| !k.is_empty()) { keys.push(Some(k)); }
+        keys.push(None);
+        keys.push(Some(String::new()));
         let bases = golden_bases(base);
         let mut diag = Vec::new();
         let mut auth_dead = false;
@@ -1900,6 +1917,7 @@ async fn admin_status(State(app): State<Arc<App>>, headers: HeaderMap) -> (Statu
         "today_resolves": today, "today_ok": today_ok,
         "success_rate": if today > 0 { today_ok as f64 / today as f64 } else { 1.0 },
         "platforms": platforms,
+        "has_cdk": app.golden_key.lock().await.is_some(),
     })))
 }
 
@@ -1979,6 +1997,51 @@ async fn admin_cookies_set(State(app): State<Arc<App>>, headers: HeaderMap, Json
     }
     (StatusCode::OK, Json(serde_json::json!({"ok":true,"platform":platform,"has_cookie":!cookie.is_empty()})))
 }
+#[derive(Deserialize)]
+struct CdkIn { cdk: String }
+/// 填 CDK：只回 has_cdk 不回值；空串=清除。落 600 文件+内存即时生效，重启自动加载。
+async fn admin_golden_list(State(app): State<Arc<App>>, headers: HeaderMap) -> (StatusCode, Json<serde_json::Value>) {
+    if !app.master_ok(header_key(&headers)) { return admin_fail(); }
+    (StatusCode::OK, Json(serde_json::json!({"ok":true,"has_cdk":app.golden_key.lock().await.is_some()})))
+}
+async fn admin_golden_set(State(app): State<Arc<App>>, headers: HeaderMap, Json(req): Json<CdkIn>)
+    -> (StatusCode, Json<serde_json::Value>) {
+    if !app.master_ok(header_key(&headers)) { return admin_fail(); }
+    let cdk = req.cdk.trim().to_string();
+    let path = golden_cdk_file();
+    if cdk.is_empty() { let _ = std::fs::remove_file(&path); }
+    else { save_cookie_file(&path, &cdk); }
+    *app.golden_key.lock().await = if cdk.is_empty() { None } else { Some(cdk.clone()) };
+    (StatusCode::OK, Json(serde_json::json!({"ok":true,"has_cdk":!cdk.is_empty()})))
+}
+
+/// 服务端填入页（不出 APK）：页面本身不含任何密钥，主密钥在页面里填，
+/// JS 带 x-yieyu-key 调 admin 接口填 CDK / 各平台 CK，填一次落 600 文件永久用。
+async fn admin_fill_page() -> axum::response::Html<&'static str> {
+    axum::response::Html(FILL_PAGE)
+}
+const FILL_PAGE: &str = r#"<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>夜雨解析填入</title>
+<style>body{font-family:sans-serif;margin:20px;max-width:560px}input,select,button{width:100%;padding:12px;margin:6px 0;box-sizing:border-box;font-size:16px}button{background:#111;color:#fff;border:0;border-radius:12px}#msg{white-space:pre-wrap}</style></head>
+<body><h2>夜雨解析填入（填一次永久用）</h2>
+<label>主密钥</label><input id="master" type="password" autocomplete="off">
+<button onclick="status()">看状态</button>
+<h3>金标 CDK</h3><input id="cdk" type="password" placeholder="自己的 CDK/authst" autocomplete="off">
+<button onclick="saveCdk()">保存 CDK</button><button onclick="clearCdk()">清除 CDK</button>
+<h3>平台 CK</h3><select id="plat"><option>netease</option><option>kuwo</option><option>kugou</option><option>migu</option><option>bilibili</option><option>qq</option></select>
+<input id="ck" type="password" placeholder="自己的 CK/cookie" autocomplete="off">
+<button onclick="saveCk()">保存 CK</button><button onclick="clearCk()">清除 CK</button>
+<pre id="msg"></pre><script>
+const H=()=>({'x-yieyu-key':document.getElementById('master').value,'Content-Type':'application/json'});
+const show=t=>document.getElementById('msg').textContent=t;
+async function call(path,body){const r=await fetch(path,{method:body?'POST':'GET',headers:H(),body:body?JSON.stringify(body):undefined});show(r.status+' '+await r.text());}
+const status=()=>call('/yieyu/v1/admin/status');
+const saveCdk=()=>call('/yieyu/v1/admin/golden',{cdk:document.getElementById('cdk').value});
+const clearCdk=()=>call('/yieyu/v1/admin/golden',{cdk:''});
+const saveCk=()=>call('/yieyu/v1/admin/cookies',{platform:document.getElementById('plat').value,cookie:document.getElementById('ck').value});
+const clearCk=()=>call('/yieyu/v1/admin/cookies',{platform:document.getElementById('plat').value,cookie:''});
+</script></body></html>"#;
+
 async fn admin_logs(State(app): State<Arc<App>>, headers: HeaderMap) -> (StatusCode, Json<serde_json::Value>) {
     if !app.master_ok(header_key(&headers)) { return admin_fail(); }
     let logs = app.logs.lock().await;
@@ -2034,7 +2097,7 @@ async fn main() {
         // 金标网关地址出厂预置（remote/config.json 与 App 构建默认值同源），环境变量可覆盖；卡密无预置
         golden_base: Some(std::env::var("GOLDEN_GATEWAY_BASE").ok().filter(|s| !s.is_empty())
             .unwrap_or_else(|| "https://c.wwwweb.top".to_string())),
-        golden_key: std::env::var("GOLDEN_GATEWAY_KEY").ok().filter(|s| !s.is_empty()),
+        golden_key: Mutex::new(load_golden_cdk()),
         rate: Mutex::new(HashMap::new()),
         started: Instant::now(),
         stats: Mutex::new(Stats::default()),
@@ -2063,6 +2126,8 @@ async fn main() {
         .route("/yieyu/v1/admin/keys/{id}/revoke", post(admin_keys_revoke))
         .route("/yieyu/v1/admin/logs", get(admin_logs))
         .route("/yieyu/v1/admin/cookies", get(admin_cookies_list).post(admin_cookies_set))
+        .route("/yieyu/v1/admin/golden", get(admin_golden_list).post(admin_golden_set))
+        .route("/yieyu/v1/admin/fill", get(admin_fill_page))
         .with_state(app);
     let addr = std::env::var("LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:18081".into());
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
@@ -2088,6 +2153,18 @@ mod tests {
             expi: 0,
             size: 10_000_000,
         }
+    }
+
+    #[test]
+    fn golden_cdk_file_roundtrip() {
+        let path = std::env::temp_dir().join("yieyu_cdk_test.txt");
+        std::env::set_var("GOLDEN_CDK_FILE", &path);
+        std::env::remove_var("GOLDEN_GATEWAY_KEY");
+        save_cookie_file(path.to_str().unwrap(), "test-cdk-value");
+        assert_eq!(load_golden_cdk().as_deref(), Some("test-cdk-value"));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(load_golden_cdk(), None);
+        std::env::remove_var("GOLDEN_CDK_FILE");
     }
 
     #[test]
