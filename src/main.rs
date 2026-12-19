@@ -242,6 +242,8 @@ pub struct App {
     qq: Mutex<QqAuth>,
     probe: Mutex<ProbeCache>,
     public_token: Option<String>,
+    /// 软件内置公开密钥：只放行解析，不放行管理/扫码（主密钥仍唯一）。
+    app_token: Option<String>,
     /// 服务内限流：公网直达形态，鉴权+限流都在服务内，不套代理转发。
     rate: Mutex<HashMap<String, (Instant, u32)>>,
     rate_per_minute: u32,
@@ -285,6 +287,9 @@ struct StreamOut {
     trial: bool,
     expires_in_seconds: i64,
     bytes: i64,
+    /// 直链需要的请求头（如 B站 CDN 的 Referer，缺了 403）；跨源补到 B站时也带。
+    #[serde(skip_serializing_if = "std::collections::HashMap::is_empty")]
+    headers: std::collections::HashMap<String, String>,
 }
 
 #[derive(Serialize)]
@@ -804,6 +809,7 @@ impl App {
     async fn cross_resolve(
         &self,
         from: &str,
+        from_id: &str,
         title: &str,
         artist: &str,
         requested: &str,
@@ -811,16 +817,17 @@ impl App {
     ) -> (Option<Chain>, Vec<String>) {
         let mut detail = vec![];
         let query = format!("{title} {artist}");
-        for target in ["kuwo", "netease", "kugou"] {
-            if target == from { continue; }
+        for target in ["kuwo", "kugou", "netease", "bilibili"] {
             let cands = match target {
                 "kuwo" => self.search_kuwo(&query).await,
                 "kugou" => self.search_kugou(&query).await,
+                "bilibili" => self.search_bilibili(title, artist).await,
                 _ => self.search_netease(&query).await,
             };
             let mut tried = 0;
             for (id, name, singer, dur) in cands {
-                if tried >= 3 { break; }
+                if tried >= 6 { break; }
+                if target == from && id == from_id { continue; }
                 if !same_song(title, artist, duration, &name, &singer, dur) { continue; }
                 tried += 1;
                 let (got, diag) = Box::pin(self.resolve(target, &id, requested, dur.or(duration))).await;
@@ -836,13 +843,17 @@ impl App {
     }
 
     async fn search_kuwo(&self, query: &str) -> Vec<(String, String, String, Option<i64>)> {
-        let url = format!(
-            "http://search.kuwo.cn/r.s?all={}&ft=music&itemset=web_2013&client=kt&pn=0&rn=10&rformat=json&encoding=utf8",
-            urlencode(query)
-        );
-        let Ok(resp) = self.http.get(&url).header("User-Agent", UA)
-            .header("Referer", "https://www.kuwo.cn/").send().await else { return vec![] };
-        let Ok(text) = resp.text().await else { return vec![] };
+        let mut text = String::new();
+        for pn in 0..1 {
+            let url = format!(
+                "http://search.kuwo.cn/r.s?all={}&ft=music&itemset=web_2013&client=kt&pn={pn}&rn=50&rformat=json&encoding=utf8",
+                urlencode(query)
+            );
+            if let Ok(resp) = self.http.get(&url).header("User-Agent", UA)
+                .header("Referer", "https://www.kuwo.cn/").send().await {
+                if let Ok(t) = resp.text().await { text.push_str(&t); }
+            }
+        }
         // 酷我回单引号伪 JSON，按字段顺序抽取，不引正则。
         let names = extract_fields(&text, "'NAME':'");
         let artists = extract_fields(&text, "'ARTIST':'");
@@ -859,7 +870,7 @@ impl App {
     async fn search_kugou(&self, query: &str) -> Vec<(String, String, String, Option<i64>)> {
         // 酷狗搜索 https 证书域名对不上（实测），http 同形态可用。
         let url = format!(
-            "http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword={}&page=1&pagesize=10&showtype=1",
+            "http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword={}&page=1&pagesize=30&showtype=1",
             urlencode(query)
         );
         let Ok(resp) = self.http.get(&url).header("User-Agent", UA).send().await
@@ -876,9 +887,42 @@ impl App {
         )).collect()
     }
 
+    async fn search_bilibili(&self, title: &str, artist: &str) -> Vec<(String, String, String, Option<i64>)> {
+        let query = format!("{title} {artist}");
+        let url = format!(
+            "https://api.bilibili.cn/x/web-interface/search/type?search_type=video&keyword={}&page=1",
+            urlencode(&query)
+        );
+        let mut body = serde_json::Value::Null;
+        for _ in 0..3 {
+            let Ok(resp) = self.http.get(&url).header("User-Agent", UA)
+                .header("Referer", "https://www.bilibili.com/")
+                .header("Cookie", "buvid3=yieyu-rust-api; b_nut=1700000000")
+                .send().await else { continue };
+            body = resp.json().await.unwrap_or_default();
+            if body.get("code").and_then(|v| v.as_i64()) == Some(0) { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        }
+        let rows = body.get("data").and_then(|d| d.get("result"))
+            .and_then(|r| r.as_array()).cloned().unwrap_or_default();
+        let (nt, na) = (norm(title), norm(artist.split(['/', '、', '&', ',']).next().unwrap_or(artist)));
+        rows.iter().filter_map(|r| {
+            let raw = r.get("title").and_then(|v| v.as_str()).unwrap_or_default()
+                .replace("<em class=\"keyword\">", "").replace("</em>", "");
+            let nraw = norm(&raw);
+            if !nraw.contains(&nt) || (!na.is_empty() && !nraw.contains(&na)) { return None; }
+            let bvid = r.get("bvid").and_then(|v| v.as_str())?.to_string();
+            let dur = r.get("duration").and_then(|v| v.as_str()).and_then(|d| {
+                let parts: Vec<i64> = d.split(':').filter_map(|x| x.parse().ok()).collect();
+                match parts.len() { 2 => Some(parts[0] * 60 + parts[1]), 3 => Some(parts[0] * 3600 + parts[1] * 60 + parts[2]), _ => None }
+            });
+            Some((bvid, title.to_string(), artist.to_string(), dur))
+        }).collect()
+    }
+
     async fn search_netease(&self, query: &str) -> Vec<(String, String, String, Option<i64>)> {
         let url = format!(
-            "https://music.163.com/api/cloudsearch/pc?s={}&type=1&limit=10",
+            "https://music.163.com/api/cloudsearch/pc?s={}&type=1&limit=30",
             urlencode(query)
         );
         let Ok(resp) = self.http.get(&url).header("User-Agent", UA)
@@ -1115,6 +1159,14 @@ async fn health() -> Json<serde_json::Value> {
     }))
 }
 
+fn stream_headers(url: &str) -> std::collections::HashMap<String, String> {
+    let mut h = std::collections::HashMap::new();
+    if url.contains("bilivideo") || url.contains("akamaized.net") {
+        h.insert("Referer".to_string(), "https://www.bilibili.com/".to_string());
+    }
+    h
+}
+
 fn header_key(headers: &HeaderMap) -> Option<&str> {
     headers.get("x-yieyu-key").and_then(|v| v.to_str().ok())
 }
@@ -1152,7 +1204,7 @@ async fn resolve_handler(
         if let (Some(title), Some(artist)) = (req.title.as_deref(), req.artist.as_deref()) {
             if !title.trim().is_empty() {
                 let (cross, cdiag) = app.cross_resolve(
-                    &req.platform, title, artist, internal, req.duration_seconds).await;
+                    &req.platform, &req.track_id, title, artist, internal, req.duration_seconds).await;
                 detail.extend(cdiag);
                 if cross.is_some() { resolved = cross; }
             }
@@ -1170,6 +1222,7 @@ async fn resolve_handler(
             Json(Envelope {
                 ok: true,
                 stream: Some(StreamOut {
+                    headers: stream_headers(&chain.url),
                     url: chain.url,
                     quality: own_quality_name(chain.qual).to_string(),
                     trial: chain.trial,
@@ -1579,6 +1632,9 @@ impl App {
     /// 解析鉴权：主密钥或未吊销未过期的分发密钥。回 (放行, 每分钟限流, 密钥id)。
     async fn resolve_auth(&self, key: Option<&str>) -> Option<(u32, Option<String>)> {
         if self.master_ok(key) { return Some((self.rate_per_minute, None)); }
+        if self.app_token.as_deref().is_some_and(|t| key == Some(t)) {
+            return Some((self.rate_per_minute, None));
+        }
         let key = key?;
         let hash = sha256_hex(key.as_bytes());
         let mut keys = self.keys.lock().await;
@@ -1725,6 +1781,7 @@ async fn main() {
         qq: Mutex::new(QqAuth::new()),
         probe: Mutex::new(ProbeCache::default()),
         public_token: std::env::var("PUBLIC_TOKEN").ok().filter(|s| !s.is_empty()),
+        app_token: std::env::var("APP_TOKEN").ok().filter(|s| !s.is_empty()),
         rate: Mutex::new(HashMap::new()),
         started: Instant::now(),
         stats: Mutex::new(Stats::default()),
@@ -1792,6 +1849,13 @@ mod tests {
         assert_eq!(own_quality("standard"), Some("128k"));
         assert_eq!(own_quality("master"), None);
         assert_eq!(own_quality_name("flac"), "lossless");
+    }
+
+    #[test]
+    fn bilibili_stream_headers_referer() {
+        let h = stream_headers("https://upos-sz-mirror.bilivideo.com/x.m4s");
+        assert_eq!(h.get("Referer").map(|v| v.as_str()), Some("https://www.bilibili.com/"));
+        assert!(stream_headers("https://m8.music.126.net/x.mp3").is_empty());
     }
 
     #[test]
