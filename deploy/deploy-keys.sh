@@ -2,8 +2,8 @@
 # 一人一钥匙预填脚本服务端必修：每钥匙限流/每日600、客人封顶high不落盘、
 # 缓存签名短链2小时、流式拉流并发帽、建钥匙顺手出预填JS。只服务端，不出APK。
 set -e
-SHA="461a4d0a464af5eb411aea99726814bf39a646e4650ae830faf4983c28156879"
-PIN="9f64e865446d7b207aa4b0e0181e3e97847f206c"
+SHA="e5ddfa5b912290a62e1205c6dfbc407d9f4808aec63131fe1cc58cd9a71c6f7a"
+PIN="83eed5a1d02b828013e37343c2b35a62288ad28b"
 mkdir -p /opt/yieyu-music-rust-api/song-cache
 # 签名密钥只生成一次存服务器环境文件，不打印、不进聊天；已有就保留。
 ENVF=/etc/yieyu-music-rust-api.env
