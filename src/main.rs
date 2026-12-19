@@ -2757,6 +2757,10 @@ const FILL_PAGE: &str = r#"<!doctype html><html lang="zh"><head><meta charset="u
 <button onclick="status()">看状态</button>
 <h3>金标 CDK</h3><input id="cdk" type="password" placeholder="自己的 CDK/authst" autocomplete="off">
 <button onclick="saveCdk()">保存 CDK</button><button onclick="clearCdk()">清除 CDK</button>
+<h3>一人一钥匙（建完出预填脚本）</h3><input id="kname" placeholder="给谁的 比如小明">
+<select id="krole"><option value="guest">客人 封顶320k不落盘</option><option value="owner">主人 全音质可落盘</option></select>
+<button onclick="makeKey()">建钥匙出脚本</button><textarea id="kscript" rows="6" style="width:100%" readonly></textarea>
+<button onclick="dlScript()">下载脚本文件</button>
 <h3>平台 CK</h3><select id="plat"><option>netease</option><option>kuwo</option><option>kugou</option><option>migu</option><option>bilibili</option><option>qq</option></select>
 <input id="ck" type="password" placeholder="自己的 CK/cookie" autocomplete="off">
 <button onclick="saveCk()">保存 CK</button><button onclick="clearCk()">清除 CK</button>
@@ -2769,6 +2773,9 @@ const saveCdk=()=>call('/yieyu/v1/admin/golden',{cdk:document.getElementById('cd
 const clearCdk=()=>call('/yieyu/v1/admin/golden',{cdk:''});
 const saveCk=()=>call('/yieyu/v1/admin/cookies',{platform:document.getElementById('plat').value,cookie:document.getElementById('ck').value});
 const clearCk=()=>call('/yieyu/v1/admin/cookies',{platform:document.getElementById('plat').value,cookie:''});
+let kfile='yieyu.js';
+async function makeKey(){const r=await fetch('/yieyu/v1/admin/keys',{method:'POST',headers:H(),body:JSON.stringify({name:document.getElementById('kname').value||'guest',role:document.getElementById('krole').value})});const d=await r.json();show(r.status+' id='+(d.id||'')+' role='+(d.role||''));document.getElementById('kscript').value=d.script||JSON.stringify(d);kfile=d.script_filename||kfile;}
+function dlScript(){const t=document.getElementById('kscript').value;if(!t)return;const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([t],{type:'text/javascript'}));a.download=kfile;a.click();}
 </script></body></html>"#;
 
 async fn admin_logs(State(app): State<Arc<App>>, headers: HeaderMap) -> (StatusCode, Json<serde_json::Value>) {
