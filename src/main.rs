@@ -817,27 +817,47 @@ impl App {
     ) -> (Option<Chain>, Vec<String>) {
         let mut detail = vec![];
         let query = format!("{title} {artist}");
-        for target in ["kuwo", "kugou", "netease", "bilibili"] {
-            let cands = match target {
-                "kuwo" => self.search_kuwo(&query).await,
-                "kugou" => self.search_kugou(&query).await,
-                "bilibili" => self.search_bilibili(title, artist).await,
-                _ => self.search_netease(&query).await,
-            };
-            let mut tried = 0;
-            for (id, name, singer, dur) in cands {
-                if tried >= 6 { break; }
-                if target == from && id == from_id { continue; }
-                if !same_song(title, artist, duration, &name, &singer, dur) { continue; }
-                tried += 1;
-                let (got, diag) = Box::pin(self.resolve(target, &id, requested, dur.or(duration))).await;
-                detail.push(format!("cross {from}->{target} id={id} {name}/{singer} dur={dur:?}"));
-                detail.extend(diag);
-                if let Some(chain) = got.filter(|c| !c.trial && complete(c, dur.or(duration))) {
-                    return (Some(chain), detail);
+        // 三遍：严格曲长（酷我/酷狗/网易）→ 放宽曲长同三家 → B站最后。
+        // B站是 dash 分片且需 Referer，落雪/部分播放端播不动，能避就避；
+        // 放宽遍仍要求歌名歌手严格对上且版本词一致（Live/伴奏等已在 same_song 拦）。
+        let mut seen: Vec<String> = vec![];
+        let mut cache: std::collections::HashMap<&str, Vec<(String, String, String, Option<i64>)>> =
+            std::collections::HashMap::new();
+        for (pass, targets) in [
+            (0, &["kuwo", "kugou", "netease"][..]),
+            (1, &["kuwo", "kugou", "netease"][..]),
+            (2, &["bilibili"][..]),
+        ] {
+            for target in targets {
+                if !cache.contains_key(target) {
+                    let found = match *target {
+                        "kuwo" => self.search_kuwo(&query).await,
+                        "kugou" => self.search_kugou(&query).await,
+                        "bilibili" => self.search_bilibili(title, artist).await,
+                        _ => self.search_netease(&query).await,
+                    };
+                    cache.insert(target, found);
                 }
+                let cands = cache.get(target).cloned().unwrap_or_default();
+                let mut tried = 0;
+                for (id, name, singer, dur) in cands {
+                    if tried >= 6 { break; }
+                    if *target == from && id == from_id { continue; }
+                    let key = format!("{target}:{id}");
+                    if seen.contains(&key) { continue; }
+                    let match_dur = if pass == 1 { None } else { duration };
+                    if !same_song(title, artist, match_dur, &name, &singer, dur) { continue; }
+                    seen.push(key);
+                    tried += 1;
+                    let (got, diag) = Box::pin(self.resolve(target, &id, requested, dur.or(duration))).await;
+                    detail.push(format!("cross {from}->{target} pass={pass} id={id} {name}/{singer} dur={dur:?}"));
+                    detail.extend(diag);
+                    if let Some(chain) = got.filter(|c| !c.trial && complete(c, dur.or(duration))) {
+                        return (Some(chain), detail);
+                    }
+                }
+                detail.push(format!("cross {from}->{target} pass={pass} tried={tried} no_complete"));
             }
-            detail.push(format!("cross {from}->{target} tried={tried} no_complete"));
         }
         (None, detail)
     }
@@ -1115,6 +1135,13 @@ pub fn same_song(
     title: &str, artist: &str, duration: Option<i64>,
     name: &str, singer: &str, dur: Option<i64>,
 ) -> bool {
+    // 版本词不一致直接拒：原曲不要 Live/现场/伴奏/翻唱版，反之亦然。
+    let version = |s: &str| {
+        let l = s.to_lowercase();
+        ["live", "现场", "演唱会", "伴奏", "remix", "翻唱", "cover", "dj版", "降半音"]
+            .iter().filter(|w| l.contains(**w)).count()
+    };
+    if version(title) != version(name) { return false; }
     let base = |s: &str| norm(s.split(['(', '（']).next().unwrap_or(s));
     let (t, n) = (base(title), base(name));
     if t.is_empty() || n.is_empty() || !(t.contains(&n) || n.contains(&t)) { return false; }
@@ -1969,6 +1996,8 @@ mod tests {
         assert!(same_song("山丘", "李宗盛", Some(438), "山丘", "李宗盛", Some(438)));
         assert!(!same_song("山丘", "李宗盛", Some(438), "山丘", "李宗盛", Some(224)));
         assert!(!same_song("我不难过", "孙燕姿", Some(272), "我不难过 (cover: 孙燕姿)", "刘慧", Some(330)));
+        assert!(!same_song("山丘", "李宗盛", Some(406), "山丘 (Live)", "李宗盛", Some(405)));
+        assert!(same_song("山丘", "李宗盛", None, "山丘", "李宗盛", Some(224)));
         assert_eq!(extract_fields("{'NAME':'山丘'},{'NAME':'成都'}", "'NAME':'"), vec!["山丘", "成都"]);
         assert_eq!(classify(&["master:fee=1 url=null".into()]), "paid_rights");
         assert_eq!(classify(&["qq M500:purl=null cookie=false".into()]), "qq_anonymous");
