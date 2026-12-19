@@ -1276,30 +1276,35 @@ impl App {
         }
         let raw_id = track_id.split('|').next().unwrap_or(track_id);
         let id = if platform == "kugou" { raw_id.to_lowercase() } else { raw_id.to_string() };
-        let mut keys: Vec<String> = vec![String::new()];
-        if let Some(k) = self.golden_key.clone().filter(|k| !k.is_empty()) { keys.push(k); }
+        let mut keys: Vec<Option<String>> = vec![None, Some(String::new())];
+        if let Some(k) = self.golden_key.clone().filter(|k| !k.is_empty()) { keys.push(Some(k)); }
         let bases = golden_bases(base);
         let mut diag = Vec::new();
+        let mut auth_dead = false;
         for word in golden_ladder(internal) {
-            for attempt in 0..6usize {
+            if auth_dead { break; }
+            for attempt in 0..3usize {
                 let base = golden_attempt_base(&bases, attempt);
                 let mut origin_down = false;
                 let mut answered = false;
                 if let Some(code) = ikun {
                     for key in &keys {
-                        let resp = self.http.post(format!("{base}/app/getUrl"))
-                            .timeout(Duration::from_secs(8))
-                            .header("User-Agent", UA)
-                            .json(&serde_json::json!({"platform": code, "musicId": id,
-                                "quality": word, "authst": key}))
-                            .send().await;
+                        let mut payload = serde_json::json!({"platform": code, "musicId": id, "quality": word});
+                        if let Some(k) = key { payload["authst"] = serde_json::json!(k); }
+                        let mut req = self.http.post(format!("{base}/app/getUrl"))
+                            .timeout(Duration::from_secs(5))
+                            .header("User-Agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.6099.43 Mobile Safari/537.36")
+                            .header("Accept", "application/json")
+                            .header("Accept-Language", "zh-CN,zh;q=0.9");
+                        if let Some(k) = key.as_deref().filter(|k| !k.is_empty()) { req = req.header("X-Request-Key", k); }
+                        let resp = req.json(&payload).send().await;
                         let resp = match resp {
                             Ok(r) => r,
                             Err(e) => { diag.push(format!("golden ikun {word} try{} net_err {e}", attempt + 1)); origin_down = true; break; }
                         };
                         let status = resp.status().as_u16();
                         if status >= 502 { diag.push(format!("golden ikun {word} try{} http={status} origin_down", attempt + 1)); origin_down = true; break; }
-                        answered = true;
+                        if status != 403 { answered = true; }
                         let body: serde_json::Value = resp.json().await.unwrap_or_default();
                         let code2 = body.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
                         let link = body.get("url").and_then(|v| v.as_str()).unwrap_or("");
@@ -1317,19 +1322,20 @@ impl App {
                             diag.push(format!("golden ikun {word} qual={qual} bytes={size} incomplete"));
                         } else {
                             diag.push(format!("golden ikun {word} http={status} code={code2} qual={qual} ekey={} no_complete", !ekey.is_empty()));
+                            if status == 403 { auth_dead = true; }
                         }
-                        if !(code2 == 403 && key.is_empty() && keys.len() > 1) { break; }
+                        if !(status == 403 || code2 == 403) { break; }
                     }
                 }
                 if let Some(code) = lx {
                     for key in &keys {
                         let mut req = self.http.get(format!("{base}/api/v0/url/{code}/{id}/{word}"))
-                            .timeout(Duration::from_secs(8))
+                            .timeout(Duration::from_secs(5))
                             .header("User-Agent", UA);
                         if let Some(t) = title.filter(|t| !t.trim().is_empty()) { req = req.query(&[("title", t)]); }
                         if let Some(a) = artist.filter(|a| !a.trim().is_empty()) { req = req.query(&[("artist", a)]); }
                         if let Some(d) = duration.filter(|d| *d > 0) { req = req.query(&[("duration", d.to_string())]); }
-                        if !key.is_empty() { req = req.header("X-Request-Key", key).query(&[("key", key)]); }
+                        if let Some(k) = key.as_deref().filter(|k| !k.is_empty()) { req = req.header("X-Request-Key", k).query(&[("key", k)]); }
                         let resp = match req.send().await {
                             Ok(r) => r,
                             Err(e) => { diag.push(format!("golden lx {word} try{} net_err {e}", attempt + 1)); origin_down = true; break; }
@@ -1354,7 +1360,7 @@ impl App {
                         } else {
                             diag.push(format!("golden lx {word} http={status} code={code2} qual={qual} no_complete"));
                         }
-                        if !(code2 == 403 && key.is_empty() && keys.len() > 1) { break; }
+                        if !(status == 403 || code2 == 403) { break; }
                     }
                 }
                 if answered && !origin_down { break; }
@@ -1363,7 +1369,7 @@ impl App {
                 }
             }
         }
-        diag.push("golden_origin_down_after_retry".into());
+        diag.push("golden_no_complete_all_forms".into());
         (None, diag)
     }
 }
@@ -1383,7 +1389,7 @@ async fn resolve_handler(
     if !app.allow(header_key(&headers).unwrap_or("anon")).await {
         return fail(StatusCode::TOO_MANY_REQUESTS, "YIEYU_RATE_LIMITED", "请求太频");
     }
-    if !matches!(req.platform.as_str(), "netease" | "kuwo" | "kugou" | "migu" | "qq") {
+    if !matches!(req.platform.as_str(), "netease" | "kuwo" | "kugou" | "migu" | "qq" | "bilibili") {
         return fail(
             StatusCode::BAD_REQUEST,
             "YIEYU_PLATFORM_UNSUPPORTED",
@@ -1398,9 +1404,22 @@ async fn resolve_handler(
         );
     };
     let t0 = Instant::now();
-    // 只留金标全通道：旧自有原平台与跨源兜底已踢，拿不到就诚实失败不冒充原版。
-    let (resolved, mut detail) = app.golden_resolve(&req.platform, &req.track_id, internal,
+    // 金标第一（403多形态重试）；金标拿不到自有原平台第二，跨源最后兜底，默认能用不冒充原版。
+    let (mut resolved, mut detail) = app.golden_resolve(&req.platform, &req.track_id, internal,
         req.title.as_deref(), req.artist.as_deref(), req.duration_seconds).await;
+    if resolved.is_none() {
+        let (got, diag) = app.resolve(&req.platform, &req.track_id, internal, req.duration_seconds).await;
+        detail.extend(diag);
+        resolved = got.filter(|c| !c.trial && complete(c, req.duration_seconds));
+    }
+    if resolved.is_none() {
+        if let (Some(t), Some(a)) = (req.title.as_deref().filter(|t| !t.trim().is_empty()),
+            req.artist.as_deref().filter(|a| !a.trim().is_empty())) {
+            let (got, diag) = app.cross_resolve(&req.platform, &req.track_id, t, a, internal, req.duration_seconds).await;
+            detail.extend(diag);
+            resolved = got;
+        }
+    }
     if resolved.is_none() {
         detail.push(format!("class={}", classify(&detail)));
     }
