@@ -156,8 +156,9 @@ pub struct Auth {
     pub last_refresh: Option<Instant>,
 }
 
-fn cookie_file() -> Option<String> {
+fn cookie_file() -> String {
     std::env::var("WY_COOKIE_FILE").ok().filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/opt/yieyu-music-rust-api/wy_cookie.txt".to_string())
 }
 
 impl Auth {
@@ -167,13 +168,14 @@ impl Auth {
             .ok()
             .filter(|s| !s.is_empty())
             .or_else(|| {
-                cookie_file()
-                    .and_then(|p| std::fs::read_to_string(p).ok())
+                std::fs::read_to_string(cookie_file()).ok()
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty())
-            });
+            })
+            .or_else(|| load_platform_cookie("netease"));
         Self {
-            state: if cookie.is_some() {
+            // 残缺 cookie（无 MUSIC_U）不算授权，免得假登录态骗人。
+            state: if has_music_u(cookie.as_deref()) {
                 AuthState::Authorized
             } else {
                 AuthState::Idle
@@ -216,6 +218,47 @@ impl QqAuth {
 pub fn cookie_value(cookie: &str, name: &str) -> Option<String> {
     cookie.split(';').filter_map(|kv| kv.trim().split_once('='))
         .find(|(k, _)| *k == name).map(|(_, v)| v.to_string())
+}
+
+/// 网易登录态真伪只看 MUSIC_U：有它才有账号权益，别的 cookie 只是指纹。
+pub fn has_music_u(cookie: Option<&str>) -> bool {
+    cookie.and_then(|c| cookie_value(c, "MUSIC_U")).is_some_and(|v| !v.trim().is_empty())
+}
+
+/// 合并 Set-Cookie 头与 803 响应体 cookie 字段。
+/// 响应体形态：MUSIC_U=x; Max-Age=..; Path=/;;__csrf=y; Max-Age=..;;
+/// 属性段（Max-Age/Path/Expires 等）跳过，同名后到覆盖先到，响应体最后合并所以它赢。
+pub fn merge_cookie_pairs(set_cookies: &[String], body_cookie: Option<&str>) -> String {
+    let mut pairs: Vec<(String, String)> = vec![];
+    let mut push = |pairs: &mut Vec<(String, String)>, text: &str| {
+        for seg in text.split(';') {
+            let Some((k, v)) = seg.trim().split_once('=') else { continue };
+            let (k, v) = (k.trim(), v.trim());
+            if k.is_empty() || v.is_empty() || k.contains(char::is_whitespace) { continue; }
+            if matches!(k.to_ascii_lowercase().as_str(),
+                "max-age" | "expires" | "path" | "domain" | "secure" | "httponly"
+                | "samesite" | "priority" | "partitioned") { continue; }
+            match pairs.iter_mut().find(|(name, _)| name == k) {
+                Some(slot) => slot.1 = v.to_string(),
+                None => pairs.push((k.to_string(), v.to_string())),
+            }
+        }
+    };
+    for h in set_cookies { push(&mut pairs, h); }
+    if let Some(b) = body_cookie { push(&mut pairs, b); }
+    pairs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ")
+}
+
+/// weapi csrf 必须跟 cookie 里 __csrf 对上，写死空串会被按无权益降级。
+pub fn csrf_of(cookie: Option<&str>) -> String {
+    cookie.and_then(|c| cookie_value(c, "__csrf")).unwrap_or_default()
+}
+
+fn url_encode_component(text: &str) -> String {
+    text.bytes().map(|b| match b {
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+        _ => format!("%{b:02X}"),
+    }).collect()
 }
 
 /// ptlogin ptqrtoken：hash33(qrsig)，公开算法事实自有实现。
@@ -435,32 +478,34 @@ impl App {
         } else {
             "aac"
         };
+        let user_cookie = self.cookie().await;
+        let has_cookie = user_cookie.is_some();
+        let music_u = has_music_u(user_cookie.as_deref());
+        let csrf = csrf_of(user_cookie.as_deref());
         let payload = serde_json::json!({
             "ids": format!("[{id}]"),
             "level": wy_level(quality),
             "encodeType": encode,
-            "csrf_token": "",
+            "csrf_token": csrf,
         });
         let form = [
             ("params", weapi_params(&payload)),
             ("encSecKey", WEAPI_ENC_SEC_KEY.to_string()),
         ];
-        let user_cookie = self.cookie().await;
-        let has_cookie = user_cookie.is_some();
         let cookie = match &user_cookie {
             Some(c) => format!("{FINGERPRINT} {c}"),
             None => FINGERPRINT.to_string(),
         };
         let req = self
             .http
-            .post("https://music.163.com/weapi/song/enhance/player/url/v1?csrf_token=")
+            .post(format!("https://music.163.com/weapi/song/enhance/player/url/v1?csrf_token={}", url_encode_component(&csrf)))
             .header("User-Agent", UA)
             .header("Referer", "https://music.163.com/")
             .header("Cookie", cookie)
             .form(&form);
         let resp = match req.send().await {
             Ok(r) => r,
-            Err(e) => return (None, format!("{quality}:net_err cookie={has_cookie} {e}")),
+            Err(e) => return (None, format!("{quality}:net_err cookie={has_cookie} music_u={music_u} {e}")),
         };
         let status = resp.status().as_u16();
         let text = resp.text().await.unwrap_or_default();
@@ -469,13 +514,13 @@ impl App {
             Err(_) => {
                 return (
                     None,
-                    format!("{quality}:http={status} body_len={} cookie={has_cookie}", text.len()),
+                    format!("{quality}:http={status} body_len={} cookie={has_cookie} music_u={music_u}", text.len()),
                 )
             }
         };
         let code = body.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
         let Some(item) = body.get("data").and_then(|d| d.get(0)) else {
-            return (None, format!("{quality}:http={status} code={code} no_data cookie={has_cookie}"));
+            return (None, format!("{quality}:http={status} code={code} no_data cookie={has_cookie} music_u={music_u}"));
         };
         let link = item.get("url").and_then(|v| v.as_str()).unwrap_or("");
         if !link.starts_with("http") {
@@ -488,7 +533,7 @@ impl App {
                 .unwrap_or(-1);
             return (
                 None,
-                format!("{quality}:http={status} code={code} item={item_code} cannot={cannot} url=null fee={fee} cookie={has_cookie}"),
+                format!("{quality}:http={status} code={code} item={item_code} cannot={cannot} url=null fee={fee} cookie={has_cookie} music_u={music_u}"),
             );
         }
         let level = item.get("level").and_then(|v| v.as_str()).unwrap_or("");
@@ -502,7 +547,7 @@ impl App {
                 .is_some_and(|v| !v.is_null()),
             expi: item.get("expi").and_then(|v| v.as_i64()).unwrap_or(0),
             size: item.get("size").and_then(|v| v.as_i64()).unwrap_or(0),
-        }), format!("{quality}:http={status} code={code} url=ok cookie={has_cookie}"))
+        }), format!("{quality}:http={status} code={code} url=ok cookie={has_cookie} music_u={music_u}"))
     }
 
 
@@ -1564,44 +1609,40 @@ async fn qr_check(
             Json(serde_json::json!({"code":502,"msg":"轮询失败"})),
         );
     };
-    let cookies: Vec<String> = resp
+    let set_cookies: Vec<String> = resp
         .headers()
         .get_all(reqwest::header::SET_COOKIE)
         .iter()
-        .filter_map(|v| v.to_str().ok())
-        .map(|s| s.split(';').next().unwrap_or("").to_string())
+        .filter_map(|v| v.to_str().ok().map(str::to_string))
         .collect();
     let body: serde_json::Value = resp.json().await.unwrap_or_default();
     let code = body.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
+    // 803 的 MUSIC_U 在响应体 cookie 字段，只收 Set-Cookie 会存残缺登录态。
+    let merged = merge_cookie_pairs(&set_cookies, body.get("cookie").and_then(|v| v.as_str()));
+    let merged_ok = code == 803 && has_music_u(Some(&merged));
+    if merged_ok {
+        save_cookie_file(&cookie_file(), &merged);
+        if let Some(path) = platform_cookie_file("netease") { save_cookie_file(&path, &merged); }
+        app.cookies.lock().await.insert("netease".to_string(), merged.clone());
+    }
     let mut auth = app.auth.lock().await;
     auth.state = match code {
         801 => AuthState::WaitingScan,
         802 => AuthState::WaitingConfirm,
-        803 => {
-            if !cookies.is_empty() {
-                let joined = cookies.join("; ");
-                if let Some(path) = cookie_file() {
-                    let _ = std::fs::write(&path, &joined);
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = std::fs::set_permissions(
-                            &path,
-                            std::fs::Permissions::from_mode(0o600),
-                        );
-                    }
-                }
-                auth.cookie = Some(joined);
-            }
+        // 803 但没 MUSIC_U 是残缺登录态：不覆盖旧 cookie、不标授权成功，如实 Failed。
+        803 if merged_ok => {
+            auth.cookie = Some(merged);
             auth.last_refresh = Some(Instant::now());
             AuthState::Authorized
         }
         800 => AuthState::Expired,
         _ => AuthState::Failed,
     };
+    let has_u = has_music_u(auth.cookie.as_deref());
     (
         StatusCode::OK,
-        Json(serde_json::json!({"code":code,"state":auth.state})),
+        Json(serde_json::json!({"code":code,"state":auth.state,
+            "has_cookie":auth.cookie.is_some(),"has_music_u":has_u})),
     )
 }
 
@@ -1638,7 +1679,8 @@ async function poll(){
   const r=await fetch('/yieyu/v1/accounts/netease/qr/check',{method:'POST',headers:H});
   const j=await r.json();
   const tip=document.getElementById('tip');
-  if(j.code===803){tip.textContent='授权成功 可以关掉这个页面了';return;}
+  if(j.code===803&&j.has_music_u){tip.textContent='授权成功 可以关掉这个页面了';return;}
+  if(j.code===803){tip.textContent='登录态残缺缺MUSIC_U 刷新页面重新扫';return;}
   if(j.code===802)tip.textContent='已扫码 请在网易云里点确认';
   if(j.code===800){tip.textContent='二维码过期 刷新页面重来';return;}
   setTimeout(()=>poll().catch(()=>setTimeout(poll,3000)),2000);
@@ -1662,6 +1704,7 @@ async fn auth_status(
         Json(serde_json::json!({
             "state": auth.state,
             "has_cookie": auth.cookie.is_some(),
+            "has_music_u": has_music_u(auth.cookie.as_deref()),
         })),
     )
 }
@@ -1784,7 +1827,7 @@ async fn keepalive(app: Arc<App>) {
     loop {
         tokio::time::sleep(Duration::from_secs(6 * 3600)).await;
         let cookie = app.cookie().await;
-        let Some(cookie) = cookie else { continue };
+        let Some(cookie) = cookie.filter(|c| has_music_u(Some(c))) else { continue };
         let ok = app
             .http
             .get("https://music.163.com/api/login/token/refresh")
@@ -1925,6 +1968,7 @@ async fn admin_status(State(app): State<Arc<App>>, headers: HeaderMap) -> (Statu
         "success_rate": if today > 0 { today_ok as f64 / today as f64 } else { 1.0 },
         "platforms": platforms,
         "has_cdk": app.golden_key.lock().await.is_some(),
+        "netease_has_music_u": has_music_u(app.auth.lock().await.cookie.as_deref()),
     })))
 }
 
@@ -1973,7 +2017,8 @@ async fn admin_cookies_list(State(app): State<Arc<App>>, headers: HeaderMap) -> 
     if !app.master_ok(header_key(&headers)) { return admin_fail(); }
     let cookies = app.cookies.lock().await;
     (StatusCode::OK, Json(serde_json::json!({"ok":true,"platforms":COOKIE_PLATFORMS.iter().map(|p|
-        serde_json::json!({"platform":p,"has_cookie":cookies.contains_key(*p)})).collect::<Vec<_>>()})))
+        serde_json::json!({"platform":p,"has_cookie":cookies.contains_key(*p),
+            "has_music_u":has_music_u(cookies.get(*p).map(|c| c.as_str()))})).collect::<Vec<_>>()})))
 }
 async fn admin_cookies_set(State(app): State<Arc<App>>, headers: HeaderMap, Json(req): Json<CookieIn>)
     -> (StatusCode, Json<serde_json::Value>) {
@@ -1992,9 +2037,12 @@ async fn admin_cookies_set(State(app): State<Arc<App>>, headers: HeaderMap, Json
         if cookie.is_empty() { cookies.remove(&platform); } else { cookies.insert(platform.clone(), cookie.clone()); }
     }
     if platform == "netease" {
+        // 与扫码落同一文件，重启后两边读到同一份登录态。
+        if cookie.is_empty() { let _ = std::fs::remove_file(cookie_file()); }
+        else { save_cookie_file(&cookie_file(), &cookie); }
         let mut a = app.auth.lock().await;
         a.cookie = if cookie.is_empty() { None } else { Some(cookie.clone()) };
-        a.state = if cookie.is_empty() { AuthState::Idle } else { AuthState::Authorized };
+        a.state = if has_music_u(Some(&cookie)) { AuthState::Authorized } else { AuthState::Idle };
     }
     if platform == "qq" {
         let mut q = app.qq.lock().await;
@@ -2002,7 +2050,8 @@ async fn admin_cookies_set(State(app): State<Arc<App>>, headers: HeaderMap, Json
         q.cookie = if cookie.is_empty() { None } else { Some(cookie.clone()) };
         q.state = if cookie.is_empty() { AuthState::Idle } else { AuthState::Authorized };
     }
-    (StatusCode::OK, Json(serde_json::json!({"ok":true,"platform":platform,"has_cookie":!cookie.is_empty()})))
+    (StatusCode::OK, Json(serde_json::json!({"ok":true,"platform":platform,
+        "has_cookie":!cookie.is_empty(),"has_music_u":has_music_u(Some(&cookie))})))
 }
 #[derive(Deserialize)]
 struct CdkIn { cdk: String }
@@ -2335,6 +2384,31 @@ mod tests {
         assert_eq!(extract_fields("{'NAME':'山丘'},{'NAME':'成都'}", "'NAME':'"), vec!["山丘", "成都"]);
         assert_eq!(classify(&["master:fee=1 url=null".into()]), "paid_rights");
         assert_eq!(classify(&["qq M500:purl=null cookie=false".into()]), "qq_anonymous");
+    }
+
+    #[test]
+    fn qr_cookie_merge_body_music_u() {
+        // 803 响应体形态：属性段跳过、双分号、响应体覆盖头里同名。
+        let headers = vec!["NMTID=old; Path=/; HttpOnly".to_string(),
+            "__csrf=headcsrf; Path=/".to_string()];
+        let body = "MUSIC_U=abc123; Max-Age=1296000; Expires=Wed, 01-Jan-2030 00:00:00 GMT; Path=/;;__csrf=bodycsrf; Max-Age=1296000; Path=/;;NMTID=new;;";
+        let merged = merge_cookie_pairs(&headers, Some(body));
+        assert_eq!(cookie_value(&merged, "MUSIC_U").as_deref(), Some("abc123"));
+        assert_eq!(cookie_value(&merged, "__csrf").as_deref(), Some("bodycsrf"));
+        assert_eq!(cookie_value(&merged, "NMTID").as_deref(), Some("new"));
+        assert!(!merged.contains("Max-Age") && !merged.contains("Path="));
+        assert!(has_music_u(Some(&merged)));
+        assert_eq!(csrf_of(Some(&merged)), "bodycsrf");
+    }
+
+    #[test]
+    fn residual_cookie_not_authorized() {
+        assert!(!has_music_u(Some("NMTID=x; __csrf=y")));
+        assert!(!has_music_u(Some("MUSIC_U=; __csrf=y")));
+        assert!(!has_music_u(None));
+        assert_eq!(csrf_of(Some("NMTID=x")), "");
+        assert_eq!(url_encode_component("a b+c"), "a%20b%2Bc");
+        assert_eq!(merge_cookie_pairs(&[], None), "");
     }
 
     #[test]
