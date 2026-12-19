@@ -1529,6 +1529,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "cbc",
+ "futures-core",
  "reqwest",
  "serde",
  "serde_json",
