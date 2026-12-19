@@ -234,12 +234,38 @@ fn save_cookie_file(path: &str, cookie: &str) {
     }
 }
 
+// ---------- 配置文件注入 cookie（对齐金标网关机制，不扫码） ----------
+// 服务端配置位挂自有账号 cookie：环境变量 {XX}_COOKIE 优先，其次
+// {XX}_COOKIE_FILE 文件，缺省 /opt/yieyu-music-rust-api/{platform}_cookie.txt（600）。
+// 面板填 cookie 入口走 admin 接口落同一文件，值永不进日志/响应。
+pub const COOKIE_PLATFORMS: [&str; 6] = ["netease", "kuwo", "kugou", "migu", "bilibili", "qq"];
+fn cookie_env_prefix(platform: &str) -> Option<&'static str> {
+    match platform {
+        "netease" => Some("WY"), "qq" => Some("QQ"), "kugou" => Some("KG"),
+        "kuwo" => Some("KW"), "migu" => Some("MG"), "bilibili" => Some("BI"),
+        _ => None,
+    }
+}
+fn platform_cookie_file(platform: &str) -> Option<String> {
+    let prefix = cookie_env_prefix(platform)?;
+    std::env::var(format!("{prefix}_COOKIE_FILE")).ok().filter(|s| !s.is_empty())
+        .or_else(|| Some(format!("/opt/yieyu-music-rust-api/{platform}_cookie.txt")))
+}
+fn load_platform_cookie(platform: &str) -> Option<String> {
+    let prefix = cookie_env_prefix(platform)?;
+    std::env::var(format!("{prefix}_COOKIE")).ok().filter(|s| !s.is_empty())
+        .or_else(|| platform_cookie_file(platform)
+            .and_then(|f| std::fs::read_to_string(f).ok())
+            .map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+}
+
 // ---------- 服务 ----------
 
 pub struct App {
     http: reqwest::Client,
     auth: Mutex<Auth>,
     qq: Mutex<QqAuth>,
+    cookies: Mutex<HashMap<String, String>>,
     probe: Mutex<ProbeCache>,
     public_token: Option<String>,
     /// 软件内置公开密钥：只放行解析，不放行管理/扫码（主密钥仍唯一）。
@@ -254,6 +280,9 @@ pub struct App {
 }
 
 impl App {
+    async fn platform_cookie(&self, platform: &str) -> Option<String> {
+        self.cookies.lock().await.get(platform).cloned()
+    }
     async fn allow(&self, key: &str) -> bool {
         let mut rate = self.rate.lock().await;
         let entry = rate
@@ -478,13 +507,9 @@ impl App {
         let url = format!(
             "http://antiserver.kuwo.cn/anti.s?type=convert_url3&rid=MUSIC_{id}&format={format}&br={br}&response=url"
         );
-        let resp = self
-            .http
-            .get(&url)
-            .header("User-Agent", UA)
-            .header("Referer", "https://www.kuwo.cn/")
-            .send()
-            .await;
+        let mut req = self.http.get(&url).header("User-Agent", UA).header("Referer", "https://www.kuwo.cn/");
+        if let Some(c) = self.platform_cookie("kuwo").await { req = req.header("Cookie", c); }
+        let resp = req.send().await;
         let resp = match resp {
             Ok(r) => r,
             Err(e) => return (None, format!("kuwo {quality}:net_err {e}")),
@@ -565,7 +590,9 @@ impl App {
         // playInfo 优先：免费形态少触发风控，拿到完整链即停，不再打 getdata。
         let url = format!("https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash={hash}");
         let mut diag = String::new();
-        if let Ok(resp) = self.http.get(&url).header("User-Agent", UA).header("Referer", "https://www.kugou.com/").send().await {
+        let mut req = self.http.get(&url).header("User-Agent", UA).header("Referer", "https://www.kugou.com/");
+        if let Some(c) = self.platform_cookie("kugou").await { req = req.header("Cookie", c); }
+        if let Ok(resp) = req.send().await {
             let status = resp.status().as_u16();
             let body: serde_json::Value = resp.json().await.unwrap_or_default();
             let st = body.get("status").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -589,7 +616,9 @@ impl App {
         }
         // getdata 兜底：playInfo 没链才打，少触发 SSA 风控。
         let url = format!("https://www.kugou.com/yy/index.php?r=play/getdata&hash={hash}&album_id={album}&mid=1&platid=4&dfid=-");
-        let resp = self.http.get(&url).header("User-Agent", UA).header("Referer", "https://www.kugou.com/").send().await;
+        let mut req = self.http.get(&url).header("User-Agent", UA).header("Referer", "https://www.kugou.com/");
+        if let Some(c) = self.platform_cookie("kugou").await { req = req.header("Cookie", c); }
+        let resp = req.send().await;
         let Ok(resp) = resp else { return (None, format!("{diag}; kugou getdata:net_err")); };
         let status = resp.status().as_u16();
         let body: serde_json::Value = resp.json().await.unwrap_or_default();
@@ -627,13 +656,14 @@ impl App {
             let url = format!(
                 "http://app.c.nf.migu.cn/MIGUM3.0/strategy/pc/listen/v1.0?resourceType=2&copyrightId={copyright}&contentId={content}&toneFlag={tone}"
             );
-            let resp = self.http.get(&url)
+            let mut req = self.http.get(&url)
                 .header("User-Agent", UA)
                 .header("Referer", "https://music.migu.cn/")
                 .header("appid", "h5").header("channel", "014X031")
                 .header("subchannel", "014X031").header("platform", "H5")
-                .header("ua", "Android_migu").header("version", "6.8.8")
-                .send().await;
+                .header("ua", "Android_migu").header("version", "6.8.8");
+            if let Some(c) = self.platform_cookie("migu").await { req = req.header("Cookie", c); }
+            let resp = req.send().await;
             let resp = match resp { Ok(r) => r, Err(e) => { detail.push(format!("migu tone={tone}:net_err {e}")); continue; } };
             let status = resp.status().as_u16();
             let body: serde_json::Value = resp.json().await.unwrap_or_default();
@@ -671,10 +701,9 @@ impl App {
             Some(c) => c,
             None => {
                 let url = format!("https://api.bilibili.cn/x/player/pagelist?bvid={bvid}");
-                let resp = self.http.get(&url)
-                    .header("User-Agent", UA)
-                    .header("Referer", "https://www.bilibili.com/")
-                    .send().await;
+                let mut req = self.http.get(&url).header("User-Agent", UA).header("Referer", "https://www.bilibili.com/");
+                if let Some(c) = self.platform_cookie("bilibili").await { req = req.header("Cookie", c); }
+                let resp = req.send().await;
                 let resp = match resp { Ok(r) => r, Err(e) => { detail.push(format!("bilibili pagelist:net_err {e}")); return (None, detail); } };
                 let status = resp.status().as_u16();
                 let body: serde_json::Value = resp.json().await.unwrap_or_default();
@@ -690,10 +719,9 @@ impl App {
             }
         };
         let url = format!("https://api.bilibili.cn/x/player/playurl?bvid={bvid}&cid={cid}&fnval=16&fourk=1");
-        let resp = self.http.get(&url)
-            .header("User-Agent", UA)
-            .header("Referer", "https://www.bilibili.com/")
-            .send().await;
+        let mut req = self.http.get(&url).header("User-Agent", UA).header("Referer", "https://www.bilibili.com/");
+        if let Some(c) = self.platform_cookie("bilibili").await { req = req.header("Cookie", c); }
+        let resp = req.send().await;
         let resp = match resp { Ok(r) => r, Err(e) => { detail.push(format!("bilibili playurl:net_err {e}")); return (None, detail); } };
         let status = resp.status().as_u16();
         let body: serde_json::Value = resp.json().await.unwrap_or_default();
@@ -1679,11 +1707,11 @@ async fn admin_status(State(app): State<Arc<App>>, headers: HeaderMap) -> (Statu
     let st = app.stats.lock().await;
     let (today, today_ok) = (st.today, st.today_ok);
     drop(st);
-    let wy = app.auth.lock().await.cookie.is_some();
-    let qq = app.qq.lock().await.cookie.is_some();
-    let platforms: Vec<_> = ["netease","kuwo","kugou","migu","bilibili","qq"].iter().map(|p| serde_json::json!({
-        "platform": p, "account": match *p { "netease" => wy, "qq" => qq, _ => false }
+    let cookies = app.cookies.lock().await;
+    let platforms: Vec<_> = COOKIE_PLATFORMS.iter().map(|p| serde_json::json!({
+        "platform": p, "account": cookies.contains_key(*p)
     })).collect();
+    drop(cookies);
     (StatusCode::OK, Json(serde_json::json!({
         "ok": true, "service": "yieyu-music-rust-api", "protocol": "yieyu/v1",
         "version": env!("CARGO_PKG_VERSION"), "uptime_seconds": app.started.elapsed().as_secs(),
@@ -1732,6 +1760,44 @@ async fn admin_keys_revoke(State(app): State<Arc<App>>, headers: HeaderMap,
     (StatusCode::OK, Json(serde_json::json!({"ok":hit})))
 }
 
+#[derive(Deserialize)]
+struct CookieIn { platform: String, cookie: String }
+/// 面板填 cookie：只回 has_cookie 不回值；空串=清除。落 600 文件+内存即时生效。
+async fn admin_cookies_list(State(app): State<Arc<App>>, headers: HeaderMap) -> (StatusCode, Json<serde_json::Value>) {
+    if !app.master_ok(header_key(&headers)) { return admin_fail(); }
+    let cookies = app.cookies.lock().await;
+    (StatusCode::OK, Json(serde_json::json!({"ok":true,"platforms":COOKIE_PLATFORMS.iter().map(|p|
+        serde_json::json!({"platform":p,"has_cookie":cookies.contains_key(*p)})).collect::<Vec<_>>()})))
+}
+async fn admin_cookies_set(State(app): State<Arc<App>>, headers: HeaderMap, Json(req): Json<CookieIn>)
+    -> (StatusCode, Json<serde_json::Value>) {
+    if !app.master_ok(header_key(&headers)) { return admin_fail(); }
+    let platform = req.platform.trim().to_string();
+    if cookie_env_prefix(&platform).is_none() {
+        return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"ok":false,"error":{"code":"YIEYU_BAD_PLATFORM","message":"平台不对"}})));
+    }
+    let cookie = req.cookie.trim().to_string();
+    if let Some(path) = platform_cookie_file(&platform) {
+        if cookie.is_empty() { let _ = std::fs::remove_file(&path); }
+        else { save_cookie_file(&path, &cookie); }
+    }
+    {
+        let mut cookies = app.cookies.lock().await;
+        if cookie.is_empty() { cookies.remove(&platform); } else { cookies.insert(platform.clone(), cookie.clone()); }
+    }
+    if platform == "netease" {
+        let mut a = app.auth.lock().await;
+        a.cookie = if cookie.is_empty() { None } else { Some(cookie.clone()) };
+        a.state = if cookie.is_empty() { AuthState::Idle } else { AuthState::Authorized };
+    }
+    if platform == "qq" {
+        let mut q = app.qq.lock().await;
+        q.uin = cookie_value(&cookie, "uin").map(|u| u.trim_start_matches('o').trim_start_matches('0').to_string());
+        q.cookie = if cookie.is_empty() { None } else { Some(cookie.clone()) };
+        q.state = if cookie.is_empty() { AuthState::Idle } else { AuthState::Authorized };
+    }
+    (StatusCode::OK, Json(serde_json::json!({"ok":true,"platform":platform,"has_cookie":!cookie.is_empty()})))
+}
 async fn admin_logs(State(app): State<Arc<App>>, headers: HeaderMap) -> (StatusCode, Json<serde_json::Value>) {
     if !app.master_ok(header_key(&headers)) { return admin_fail(); }
     let logs = app.logs.lock().await;
@@ -1780,6 +1846,7 @@ async fn main() {
             .expect("http client"),
         auth: Mutex::new(Auth::new()),
         qq: Mutex::new(QqAuth::new()),
+        cookies: Mutex::new(COOKIE_PLATFORMS.iter().filter_map(|p| load_platform_cookie(p).map(|c| (p.to_string(), c))).collect()),
         probe: Mutex::new(ProbeCache::default()),
         public_token: std::env::var("PUBLIC_TOKEN").ok().filter(|s| !s.is_empty()),
         app_token: std::env::var("APP_TOKEN").ok().filter(|s| !s.is_empty()),
@@ -1810,6 +1877,7 @@ async fn main() {
         .route("/yieyu/v1/admin/keys", get(admin_keys_list).post(admin_keys_create))
         .route("/yieyu/v1/admin/keys/{id}/revoke", post(admin_keys_revoke))
         .route("/yieyu/v1/admin/logs", get(admin_logs))
+        .route("/yieyu/v1/admin/cookies", get(admin_cookies_list).post(admin_cookies_set))
         .with_state(app);
     let addr = std::env::var("LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:18081".into());
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
