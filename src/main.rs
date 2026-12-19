@@ -4,9 +4,9 @@
 //! 不抄任何 AGPL 代码。
 
 use axum::{
-    extract::State,
-    http::{HeaderMap, StatusCode},
-    response::Json,
+    extract::{Path, Query, State},
+    http::{header, HeaderMap, StatusCode},
+    response::{IntoResponse, Json, Response},
     routing::{get, post},
     Router,
 };
@@ -153,6 +153,7 @@ pub struct Auth {
     pub state: AuthState,
     pub unikey: Option<String>,
     pub cookie: Option<String>,
+    pub cookie_source: &'static str,
     pub last_refresh: Option<Instant>,
 }
 
@@ -163,16 +164,15 @@ fn cookie_file() -> String {
 
 impl Auth {
     fn new() -> Self {
-        // 自有账号 cookie：环境变量优先，其次扫码后持久化的文件（600，不进日志/响应）。
-        let cookie = std::env::var("WY_COOKIE")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .or_else(|| {
-                std::fs::read_to_string(cookie_file()).ok()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-            })
-            .or_else(|| load_platform_cookie("netease"));
+        // 加载顺序：完整登录态（含 MUSIC_U）优先，残缺的排后面。
+        // 环境变量里若留着旧残缺 cookie，不能盖掉扫码落盘的完整登录态。
+        let candidates: [(&'static str, Option<String>); 3] = [
+            ("env", std::env::var("WY_COOKIE").ok().filter(|v| !v.is_empty())),
+            ("wy_file", std::fs::read_to_string(cookie_file()).ok()
+                .map(|v| v.trim().to_string()).filter(|v| !v.is_empty())),
+            ("platform", load_platform_cookie("netease")),
+        ];
+        let (cookie_source, cookie) = pick_complete_cookie(candidates);
         Self {
             // 残缺 cookie（无 MUSIC_U）不算授权，免得假登录态骗人。
             state: if has_music_u(cookie.as_deref()) {
@@ -182,6 +182,7 @@ impl Auth {
             },
             unikey: None,
             cookie,
+            cookie_source,
             last_refresh: None,
         }
     }
@@ -223,6 +224,25 @@ pub fn cookie_value(cookie: &str, name: &str) -> Option<String> {
 /// 网易登录态真伪只看 MUSIC_U：有它才有账号权益，别的 cookie 只是指纹。
 pub fn has_music_u(cookie: Option<&str>) -> bool {
     cookie.and_then(|c| cookie_value(c, "MUSIC_U")).is_some_and(|v| !v.trim().is_empty())
+}
+
+/// 候选里先挑含 MUSIC_U 的完整登录态，没有才退回第一个非空的。
+pub fn pick_complete_cookie<const N: usize>(
+    candidates: [(&'static str, Option<String>); N],
+) -> (&'static str, Option<String>) {
+    let mut fallback: (&'static str, Option<String>) = ("none", None);
+    for (source, cookie) in candidates {
+        if has_music_u(cookie.as_deref()) { return (source, cookie); }
+        if fallback.1.is_none() && cookie.is_some() { fallback = (source, cookie); }
+    }
+    fallback
+}
+
+/// cookie 键名清单（只记键名不记值），诊断登录态残缺用。
+pub fn cookie_keys(cookie: Option<&str>) -> Vec<String> {
+    cookie.map(|c| c.split(';').filter_map(|kv| kv.trim().split_once('='))
+        .map(|(k, _)| k.trim().to_string()).filter(|k| !k.is_empty()).collect())
+        .unwrap_or_default()
 }
 
 /// 合并 Set-Cookie 头与 803 响应体 cookie 字段。
@@ -268,13 +288,16 @@ pub fn ptqrtoken(qrsig: &str) -> i64 {
     e & 0x7fff_ffff
 }
 
-fn save_cookie_file(path: &str, cookie: &str) {
-    let _ = std::fs::write(path, cookie);
+fn save_cookie_file(path: &str, cookie: &str) -> bool {
+    // 原子落盘：先写同目录临时文件再改名，重启/断电不留半截 cookie。
+    let tmp = format!("{path}.tmp");
+    if std::fs::write(&tmp, cookie).is_err() { return false; }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
     }
+    std::fs::rename(&tmp, path).is_ok()
 }
 
 // ---------- 金标 CDK(authst) 填一次永久用 ----------
@@ -310,10 +333,120 @@ fn platform_cookie_file(platform: &str) -> Option<String> {
 }
 fn load_platform_cookie(platform: &str) -> Option<String> {
     let prefix = cookie_env_prefix(platform)?;
-    std::env::var(format!("{prefix}_COOKIE")).ok().filter(|s| !s.is_empty())
-        .or_else(|| platform_cookie_file(platform)
+    // 环境变量残缺、文件完整时文件赢，反之亦然：完整登录态优先。
+    pick_complete_cookie([
+        ("env", std::env::var(format!("{prefix}_COOKIE")).ok().filter(|s| !s.is_empty())),
+        ("file", platform_cookie_file(platform)
             .and_then(|f| std::fs::read_to_string(f).ok())
-            .map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+            .map(|s| s.trim().to_string()).filter(|s| !s.is_empty())),
+    ]).1
+}
+
+// ---------- 歌曲真实字节缓存（只服务端，封顶淘汰） ----------
+// 解析拿到完整链后后台下载全字节落盘；重播直接回服务器缓存地址，
+// 没 VIP/直链过期也能播。试听/占位链不缓存，字节数对不上不落盘。
+// 封顶默认 2GB（约200首），超了按最久没播淘汰；SONG_CACHE_MAX_BYTES 可调。
+
+#[derive(Clone, Serialize, Deserialize)]
+struct CacheMeta {
+    platform: String,
+    track_id: String,
+    quality: String,
+    bytes: i64,
+    content_type: String,
+    title: String,
+    last_access: i64,
+}
+
+pub struct SongCache {
+    dir: String,
+    max_bytes: i64,
+    hits: Mutex<u64>,
+    downloading: Mutex<std::collections::HashSet<String>>,
+}
+
+impl SongCache {
+    fn new() -> Self {
+        let dir = std::env::var("SONG_CACHE_DIR").ok().filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/opt/yieyu-music-rust-api/song-cache".to_string());
+        let _ = std::fs::create_dir_all(&dir);
+        let max_bytes = std::env::var("SONG_CACHE_MAX_BYTES").ok()
+            .and_then(|s| s.parse::<i64>().ok()).filter(|v| *v > 0)
+            .unwrap_or(2_000_000_000);
+        Self { dir, max_bytes, hits: Mutex::new(0), downloading: Mutex::new(Default::default()) }
+    }
+    fn id(platform: &str, track_id: &str, internal_quality: &str) -> String {
+        sha256_hex(format!("{platform}:{track_id}:{internal_quality}").as_bytes())
+    }
+    fn bin_path(&self, id: &str) -> String { format!("{}/{id}.bin", self.dir) }
+    fn meta_path(&self, id: &str) -> String { format!("{}/{id}.json", self.dir) }
+    fn lookup(&self, id: &str) -> Option<CacheMeta> {
+        let meta: CacheMeta = serde_json::from_str(
+            &std::fs::read_to_string(self.meta_path(id)).ok()?).ok()?;
+        let len = std::fs::metadata(self.bin_path(id)).ok()?.len() as i64;
+        if meta.bytes <= 0 || len != meta.bytes { return None; }
+        Some(meta)
+    }
+    fn touch(&self, id: &str, meta: &CacheMeta) {
+        let mut m = meta.clone();
+        m.last_access = now_secs();
+        if let Ok(t) = serde_json::to_string(&m) { save_cookie_file(&self.meta_path(id), &t); }
+    }
+    fn entries(&self) -> Vec<(String, CacheMeta)> {
+        let mut out = vec![];
+        if let Ok(rd) = std::fs::read_dir(&self.dir) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if let Some(id) = name.strip_suffix(".json") {
+                    if let Some(m) = self.lookup(id) { out.push((id.to_string(), m)); }
+                }
+            }
+        }
+        out
+    }
+    async fn stats(&self) -> (usize, i64, u64) {
+        let entries = self.entries();
+        (entries.len(), entries.iter().map(|(_, m)| m.bytes).sum(), *self.hits.lock().await)
+    }
+    fn evict(&self, keep_id: &str) {
+        let entries: Vec<(String, i64, i64)> = self.entries().into_iter()
+            .map(|(id, m)| (id, m.bytes, m.last_access)).collect();
+        for id in evict_plan(entries, self.max_bytes, keep_id) {
+            let _ = std::fs::remove_file(self.bin_path(&id));
+            let _ = std::fs::remove_file(self.meta_path(&id));
+        }
+    }
+}
+
+/// 超封顶时按最久没播淘汰，刚存的 keep 不淘汰。纯函数方便单测。
+pub fn evict_plan(mut entries: Vec<(String, i64, i64)>, max_bytes: i64, keep_id: &str) -> Vec<String> {
+    let mut total: i64 = entries.iter().map(|(_, b, _)| *b).sum();
+    entries.sort_by_key(|(_, _, last)| *last);
+    let mut out = vec![];
+    for (id, bytes, _) in entries {
+        if total <= max_bytes { break; }
+        if id == keep_id { continue; }
+        total -= bytes;
+        out.push(id);
+    }
+    out
+}
+
+/// Range 头解析：bytes=start-end / start- / -suffix。回闭区间。
+pub fn parse_range(header: &str, total: u64) -> Option<(u64, u64)> {
+    let spec = header.trim().strip_prefix("bytes=")?.split(',').next()?.trim();
+    let (a, b) = spec.split_once('-')?;
+    if total == 0 { return None; }
+    if a.is_empty() {
+        let suffix: u64 = b.parse().ok()?;
+        if suffix == 0 { return None; }
+        return Some((total.saturating_sub(suffix), total - 1));
+    }
+    let start: u64 = a.parse().ok()?;
+    if start >= total { return None; }
+    let end = if b.is_empty() { total - 1 } else { b.parse::<u64>().ok()?.min(total - 1) };
+    if end < start { return None; }
+    Some((start, end))
 }
 
 // ---------- 服务 ----------
@@ -337,6 +470,7 @@ pub struct App {
     stats: Mutex<Stats>,
     logs: Mutex<Vec<LogEntry>>,
     keys: Mutex<Vec<ApiKey>>,
+    cache: SongCache,
 }
 
 impl App {
@@ -1471,6 +1605,32 @@ async fn resolve_handler(
         );
     };
     let t0 = Instant::now();
+    // 缓存第一：播过的歌真实字节在服务器上，没 VIP/直链过期也能播。
+    let cache_id = SongCache::id(&req.platform, &req.track_id, internal);
+    if let Some(meta) = app.cache.lookup(&cache_id) {
+        *app.cache.hits.lock().await += 1;
+        app.cache.touch(&cache_id, &meta);
+        let host = headers.get(header::HOST).and_then(|v| v.to_str().ok())
+            .unwrap_or("47.93.170.110:18083");
+        let key = header_key(&headers).unwrap_or("");
+        let detail = vec![format!("cache_hit=true bytes={} qual={}", meta.bytes, meta.quality)];
+        app.record(&req.platform, &req.quality, true, t0.elapsed().as_millis() as u64,
+            meta.bytes, req.title.as_deref().unwrap_or(""), &detail).await;
+        return (StatusCode::OK, Json(Envelope {
+            ok: true,
+            stream: Some(StreamOut {
+                headers: Default::default(),
+                url: format!("http://{host}/yieyu/v1/cache/{cache_id}?key={}",
+                    url_encode_component(key)),
+                quality: meta.quality.clone(),
+                trial: false,
+                expires_in_seconds: 0,
+                bytes: meta.bytes,
+            }),
+            error: None,
+            detail,
+        }));
+    }
     // 金标第一（403多形态重试）；金标拿不到自有原平台第二，跨源最后兜底，默认能用不冒充原版。
     let (mut resolved, mut detail) = app.golden_resolve(&req.platform, &req.track_id, internal,
         req.title.as_deref(), req.artist.as_deref(), req.duration_seconds).await;
@@ -1493,6 +1653,16 @@ async fn resolve_handler(
     app.record(&req.platform, &req.quality, resolved.is_some(), t0.elapsed().as_millis() as u64,
         resolved.as_ref().map(|c| c.size).unwrap_or(0),
         req.title.as_deref().unwrap_or(""), &detail).await;
+    // 完整链后台存真实字节，不挡首播；下次重播走缓存。
+    if let Some(chain) = resolved.clone().filter(|c| !c.trial && c.size > 0
+        && c.size <= app.cache.max_bytes && complete(c, req.duration_seconds)) {
+        let app2 = app.clone();
+        let (platform, track_id, title) = (req.platform.clone(), req.track_id.clone(),
+            req.title.clone().unwrap_or_default());
+        tokio::spawn(async move {
+            app2.cache_store(cache_id, platform, track_id, title, chain).await;
+        });
+    }
     match resolved {
         Some(chain) => (
             StatusCode::OK,
@@ -1525,6 +1695,141 @@ async fn resolve_handler(
     }
 }
 
+impl App {
+    /// 后台下载完整链全字节落盘：字节数与解析报数一致才原子改名，防半截/试听冒充。
+    async fn cache_store(&self, id: String, platform: String, track_id: String,
+        title: String, chain: Chain) {
+        if self.cache.lookup(&id).is_some() { return; }
+        {
+            let mut ing = self.cache.downloading.lock().await;
+            if !ing.insert(id.clone()) { return; }
+        }
+        let done = self.cache_download(&id, &platform, &track_id, &title, &chain).await;
+        self.cache.downloading.lock().await.remove(&id);
+        if done { self.cache.evict(&id); }
+    }
+    async fn cache_download(&self, id: &str, platform: &str, track_id: &str,
+        title: &str, chain: &Chain) -> bool {
+        let mut req = self.http.get(&chain.url).header("User-Agent", UA)
+            .timeout(Duration::from_secs(180));
+        for (k, v) in stream_headers(&chain.url) { req = req.header(k, v); }
+        let Ok(mut resp) = req.send().await else { return false };
+        if !resp.status().is_success() { return false; }
+        let content_type = resp.headers().get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()).unwrap_or("audio/mpeg").to_string();
+        let tmp = format!("{}/{id}.tmp", self.cache.dir);
+        let mut file = match std::fs::File::create(&tmp) { Ok(f) => f, Err(_) => return false };
+        let mut written: i64 = 0;
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    use std::io::Write;
+                    if file.write_all(&chunk).is_err() { let _ = std::fs::remove_file(&tmp); return false; }
+                    written += chunk.len() as i64;
+                    if written > self.cache.max_bytes { let _ = std::fs::remove_file(&tmp); return false; }
+                }
+                Ok(None) => break,
+                Err(_) => { let _ = std::fs::remove_file(&tmp); return false; }
+            }
+        }
+        drop(file);
+        if written != chain.size { let _ = std::fs::remove_file(&tmp); return false; }
+        if std::fs::rename(&tmp, self.cache.bin_path(id)).is_err() { return false; }
+        let meta = CacheMeta {
+            platform: platform.into(), track_id: track_id.into(),
+            quality: own_quality_name(chain.qual).into(), bytes: written,
+            content_type, title: title.into(), last_access: now_secs(),
+        };
+        match serde_json::to_string(&meta) {
+            Ok(t) => save_cookie_file(&self.cache.meta_path(id), &t),
+            Err(_) => false,
+        }
+    }
+}
+
+/// 缓存字节回放：鉴权（header 或 ?key=，播放器带不了头）+ Range 拖进度。
+async fn cache_handler(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let key = header_key(&headers).map(str::to_string).or_else(|| q.get("key").cloned());
+    if app.resolve_auth(key.as_deref()).await.is_none() {
+        return (StatusCode::UNAUTHORIZED, "密钥不对").into_response();
+    }
+    if id.len() != 64 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
+        return (StatusCode::BAD_REQUEST, "缓存id不对").into_response();
+    }
+    let Some(meta) = app.cache.lookup(&id) else {
+        return (StatusCode::NOT_FOUND, "缓存里没有").into_response();
+    };
+    app.cache.touch(&id, &meta);
+    let total = meta.bytes as u64;
+    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok())
+        .and_then(|h| parse_range(h, total));
+    let (start, end, status) = match range {
+        Some((s, e)) => (s, e, StatusCode::PARTIAL_CONTENT),
+        None => (0, total - 1, StatusCode::OK),
+    };
+    let len = (end - start + 1) as usize;
+    let mut buf = vec![0u8; len];
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let Ok(mut f) = std::fs::File::open(app.cache.bin_path(&id)) else {
+            return (StatusCode::NOT_FOUND, "缓存文件没了").into_response();
+        };
+        if f.seek(SeekFrom::Start(start)).is_err() || f.read_exact(&mut buf).is_err() {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "缓存读失败").into_response();
+        }
+    }
+    let mut resp = (status, buf).into_response();
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, meta.content_type.parse().unwrap_or(
+        header::HeaderValue::from_static("audio/mpeg")));
+    h.insert(header::ACCEPT_RANGES, header::HeaderValue::from_static("bytes"));
+    h.insert(header::CONTENT_LENGTH, len.into());
+    if status == StatusCode::PARTIAL_CONTENT {
+        if let Ok(v) = format!("bytes {start}-{end}/{total}").parse() {
+            h.insert(header::CONTENT_RANGE, v);
+        }
+    }
+    resp
+}
+
+/// 扫码上游一发：weapi 加密 POST 形态优先（803 的 cookie 在响应体），
+/// 裸 GET /api 形态兜底。回 (Set-Cookie 头清单, 响应体)。
+async fn qr_upstream(app: &App, weapi_path: &str, payload: serde_json::Value, get_url: &str)
+    -> Option<(Vec<String>, serde_json::Value)> {
+    let form = [("params", weapi_params(&payload)),
+                ("encSecKey", WEAPI_ENC_SEC_KEY.to_string())];
+    let weapi = app.http
+        .post(format!("https://music.163.com/weapi/{weapi_path}?csrf_token="))
+        .header("User-Agent", UA)
+        .header("Referer", "https://music.163.com/")
+        .header("Cookie", FINGERPRINT)
+        .form(&form)
+        .send().await;
+    if let Ok(resp) = weapi {
+        let set_cookies: Vec<String> = resp.headers()
+            .get_all(reqwest::header::SET_COOKIE).iter()
+            .filter_map(|v| v.to_str().ok().map(str::to_string)).collect();
+        if let Ok(body) = resp.json::<serde_json::Value>().await {
+            let code = body.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
+            if matches!(code, 200 | 800..=803) { return Some((set_cookies, body)); }
+        }
+    }
+    let resp = app.http.get(get_url)
+        .header("User-Agent", UA)
+        .header("Referer", "https://music.163.com/")
+        .send().await.ok()?;
+    let set_cookies: Vec<String> = resp.headers()
+        .get_all(reqwest::header::SET_COOKIE).iter()
+        .filter_map(|v| v.to_str().ok().map(str::to_string)).collect();
+    let body: serde_json::Value = resp.json().await.unwrap_or_default();
+    Some((set_cookies, body))
+}
+
 /// 扫码开始：拿 unikey，状态机进 WaitingScan，前端拿 key 拼二维码。
 async fn qr_start(
     State(app): State<Arc<App>>,
@@ -1536,20 +1841,10 @@ async fn qr_start(
             Json(serde_json::json!({"code":401,"msg":"token 不对"})),
         );
     }
-    let url = "https://music.163.com/api/login/qrcode/unikey?type=1";
-    let body: Option<serde_json::Value> = async {
-        app.http
-            .get(url)
-            .header("User-Agent", UA)
-            .header("Referer", "https://music.163.com/")
-            .send()
-            .await
-            .ok()?
-            .json()
-            .await
-            .ok()
-    }
-    .await;
+    let body = qr_upstream(&app, "login/qrcode/unikey",
+        serde_json::json!({"type": 1, "csrf_token": ""}),
+        "https://music.163.com/api/login/qrcode/unikey?type=1").await
+        .map(|(_, b)| b);
     let unikey = body
         .as_ref()
         .and_then(|b| b.get("unikey"))
@@ -1595,43 +1890,58 @@ async fn qr_check(
             }
         }
     };
-    let url = format!("https://music.163.com/api/login/qrcode/client/login?type=1&key={key}");
-    let resp = app
-        .http
-        .get(&url)
-        .header("User-Agent", UA)
-        .header("Referer", "https://music.163.com/")
-        .send()
-        .await;
-    let Ok(resp) = resp else {
+    let get_url = format!("https://music.163.com/api/login/qrcode/client/login?type=1&key={key}");
+    let Some((mut set_cookies, body)) = qr_upstream(&app, "login/qrcode/client/login",
+        serde_json::json!({"key": key, "type": 1, "csrf_token": ""}), &get_url).await else {
         return (
             StatusCode::BAD_GATEWAY,
             Json(serde_json::json!({"code":502,"msg":"轮询失败"})),
         );
     };
-    let set_cookies: Vec<String> = resp
-        .headers()
-        .get_all(reqwest::header::SET_COOKIE)
-        .iter()
-        .filter_map(|v| v.to_str().ok().map(str::to_string))
-        .collect();
-    let body: serde_json::Value = resp.json().await.unwrap_or_default();
-    let code = body.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
-    // 803 的 MUSIC_U 在响应体 cookie 字段，只收 Set-Cookie 会存残缺登录态。
-    let merged = merge_cookie_pairs(&set_cookies, body.get("cookie").and_then(|v| v.as_str()));
+    let mut code = body.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
+    let mut merged = merge_cookie_pairs(&set_cookies, body.get("cookie").and_then(|v| v.as_str()));
+    // weapi 803 但没 MUSIC_U：再用裸 GET 形态补一发，两份 cookie 合并。
+    if code == 803 && !has_music_u(Some(&merged)) {
+        if let Ok(resp) = app.http.get(&get_url)
+            .header("User-Agent", UA)
+            .header("Referer", "https://music.163.com/")
+            .send().await {
+            set_cookies.extend(resp.headers().get_all(reqwest::header::SET_COOKIE).iter()
+                .filter_map(|v| v.to_str().ok().map(str::to_string)));
+            let body2: serde_json::Value = resp.json().await.unwrap_or_default();
+            if body2.get("code").and_then(|v| v.as_i64()) == Some(803) {
+                merged = merge_cookie_pairs(&set_cookies,
+                    body2.get("cookie").and_then(|v| v.as_str())
+                        .or_else(|| body.get("cookie").and_then(|v| v.as_str())));
+            }
+        }
+    }
+    let _ = &mut code;
     let merged_ok = code == 803 && has_music_u(Some(&merged));
+    let mut saved = false;
     if merged_ok {
-        save_cookie_file(&cookie_file(), &merged);
-        if let Some(path) = platform_cookie_file("netease") { save_cookie_file(&path, &merged); }
+        saved = save_cookie_file(&cookie_file(), &merged);
+        if let Some(path) = platform_cookie_file("netease") {
+            saved = save_cookie_file(&path, &merged) && saved;
+        }
         app.cookies.lock().await.insert("netease".to_string(), merged.clone());
     }
     let mut auth = app.auth.lock().await;
+    // 轮询竞态：已存完整登录态后，后到的残缺 803/过期响应不许降级。
+    if !merged_ok && has_music_u(auth.cookie.as_deref()) && matches!(code, 800 | 803) {
+        let has_u = true;
+        return (StatusCode::OK, Json(serde_json::json!({"code":803,"state":AuthState::Authorized,
+            "has_cookie":true,"has_music_u":has_u,"saved":true,
+            "cookie_source":auth.cookie_source,
+            "cookie_keys":cookie_keys(auth.cookie.as_deref())})));
+    }
     auth.state = match code {
         801 => AuthState::WaitingScan,
         802 => AuthState::WaitingConfirm,
         // 803 但没 MUSIC_U 是残缺登录态：不覆盖旧 cookie、不标授权成功，如实 Failed。
         803 if merged_ok => {
             auth.cookie = Some(merged);
+            auth.cookie_source = "qr";
             auth.last_refresh = Some(Instant::now());
             AuthState::Authorized
         }
@@ -1642,15 +1952,19 @@ async fn qr_check(
     (
         StatusCode::OK,
         Json(serde_json::json!({"code":code,"state":auth.state,
-            "has_cookie":auth.cookie.is_some(),"has_music_u":has_u})),
+            "has_cookie":auth.cookie.is_some(),"has_music_u":has_u,
+            "saved":saved,"cookie_source":auth.cookie_source,
+            "cookie_keys":cookie_keys(auth.cookie.as_deref())})),
     )
 }
 
 
 /// 扫码页（手机浏览器开）：页面自己调 qr/start 渲染二维码、轮询 qr/check。
 /// key 从地址栏 ?key= 读，只在浏览器本地用；二维码内容是网易云官方登录链接。
-async fn qr_page() -> axum::response::Html<&'static str> {
-    axum::response::Html(QR_PAGE)
+async fn qr_page() -> impl axum::response::IntoResponse {
+    // 禁缓存：旧版页面 JS 曾只看 803 就报授权成功，残缺登录态也报喜。
+    ([(axum::http::header::CACHE_CONTROL, "no-store")],
+     axum::response::Html(QR_PAGE))
 }
 
 const QR_PAGE: &str = r##"<!doctype html><html lang="zh"><head><meta charset="utf-8">
@@ -1679,7 +1993,8 @@ async function poll(){
   const r=await fetch('/yieyu/v1/accounts/netease/qr/check',{method:'POST',headers:H});
   const j=await r.json();
   const tip=document.getElementById('tip');
-  if(j.code===803&&j.has_music_u){tip.textContent='授权成功 可以关掉这个页面了';return;}
+  if(j.code===803&&j.has_music_u&&j.saved){tip.textContent='授权成功 可以关掉这个页面了';return;}
+  if(j.code===803&&j.has_music_u){tip.textContent='授权成功但落盘失败 重启会丢 告诉MAX';return;}
   if(j.code===803){tip.textContent='登录态残缺缺MUSIC_U 刷新页面重新扫';return;}
   if(j.code===802)tip.textContent='已扫码 请在网易云里点确认';
   if(j.code===800){tip.textContent='二维码过期 刷新页面重来';return;}
@@ -1705,6 +2020,8 @@ async fn auth_status(
             "state": auth.state,
             "has_cookie": auth.cookie.is_some(),
             "has_music_u": has_music_u(auth.cookie.as_deref()),
+            "cookie_source": auth.cookie_source,
+            "cookie_keys": cookie_keys(auth.cookie.as_deref()),
         })),
     )
 }
@@ -1960,6 +2277,7 @@ async fn admin_status(State(app): State<Arc<App>>, headers: HeaderMap) -> (Statu
         "platform": p, "account": cookies.contains_key(*p)
     })).collect();
     drop(cookies);
+    let (cache_songs, cache_bytes, cache_hits) = app.cache.stats().await;
     (StatusCode::OK, Json(serde_json::json!({
         "ok": true, "service": "yieyu-music-rust-api", "protocol": "yieyu/v1",
         "version": env!("CARGO_PKG_VERSION"), "uptime_seconds": app.started.elapsed().as_secs(),
@@ -1969,6 +2287,8 @@ async fn admin_status(State(app): State<Arc<App>>, headers: HeaderMap) -> (Statu
         "platforms": platforms,
         "has_cdk": app.golden_key.lock().await.is_some(),
         "netease_has_music_u": has_music_u(app.auth.lock().await.cookie.as_deref()),
+        "cache_songs": cache_songs, "cache_bytes": cache_bytes,
+        "cache_hits": cache_hits, "cache_max_bytes": app.cache.max_bytes,
     })))
 }
 
@@ -2028,6 +2348,12 @@ async fn admin_cookies_set(State(app): State<Arc<App>>, headers: HeaderMap, Json
         return (StatusCode::BAD_REQUEST, Json(serde_json::json!({"ok":false,"error":{"code":"YIEYU_BAD_PLATFORM","message":"平台不对"}})));
     }
     let cookie = req.cookie.trim().to_string();
+    // 网易残缺 cookie 不许盖掉已有完整登录态；空串清除仍放行。
+    if platform == "netease" && !cookie.is_empty() && !has_music_u(Some(&cookie))
+        && has_music_u(app.auth.lock().await.cookie.as_deref()) {
+        return (StatusCode::OK, Json(serde_json::json!({"ok":true,"platform":platform,
+            "has_cookie":true,"has_music_u":true,"kept_complete":true})));
+    }
     if let Some(path) = platform_cookie_file(&platform) {
         if cookie.is_empty() { let _ = std::fs::remove_file(&path); }
         else { save_cookie_file(&path, &cookie); }
@@ -2041,6 +2367,7 @@ async fn admin_cookies_set(State(app): State<Arc<App>>, headers: HeaderMap, Json
         if cookie.is_empty() { let _ = std::fs::remove_file(cookie_file()); }
         else { save_cookie_file(&cookie_file(), &cookie); }
         let mut a = app.auth.lock().await;
+        a.cookie_source = if cookie.is_empty() { "none" } else { "admin" };
         a.cookie = if cookie.is_empty() { None } else { Some(cookie.clone()) };
         a.state = if has_music_u(Some(&cookie)) { AuthState::Authorized } else { AuthState::Idle };
     }
@@ -2159,6 +2486,7 @@ async fn main() {
         stats: Mutex::new(Stats::default()),
         logs: Mutex::new(Vec::new()),
         keys: Mutex::new(load_keys()),
+        cache: SongCache::new(),
         rate_per_minute: std::env::var("RATE_LIMIT_PER_MINUTE")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -2168,6 +2496,7 @@ async fn main() {
     let router = Router::new()
         .route("/yieyu/v1/health", get(health))
         .route("/yieyu/v1/resolve", post(resolve_handler))
+        .route("/yieyu/v1/cache/{id}", get(cache_handler))
         .route("/yieyu/v1/accounts/netease/qr/start", post(qr_start))
         .route("/yieyu/v1/accounts/netease/qr/check", post(qr_check))
         .route("/yieyu/v1/accounts/netease/status", get(auth_status))
@@ -2221,6 +2550,20 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert_eq!(load_golden_cdk(), None);
         std::env::remove_var("GOLDEN_CDK_FILE");
+    }
+
+    #[test]
+    fn song_cache_evict_and_range() {
+        let entries = vec![
+            ("a".to_string(), 600, 1), ("b".to_string(), 600, 2), ("c".to_string(), 600, 3),
+        ];
+        assert_eq!(evict_plan(entries.clone(), 1200, "c"), ["a"]);
+        assert_eq!(evict_plan(entries, 500, "a"), ["b", "c"]);
+        assert_eq!(parse_range("bytes=0-65535", 13_058_387), Some((0, 65535)));
+        assert_eq!(parse_range("bytes=100-", 1000), Some((100, 999)));
+        assert_eq!(parse_range("bytes=-50", 1000), Some((950, 999)));
+        assert_eq!(parse_range("bytes=1000-", 1000), None);
+        assert_eq!(SongCache::id("netease", "26598946", "320k").len(), 64);
     }
 
     #[test]
@@ -2407,6 +2750,31 @@ mod tests {
         assert!(!has_music_u(Some("MUSIC_U=; __csrf=y")));
         assert!(!has_music_u(None));
         assert_eq!(csrf_of(Some("NMTID=x")), "");
+    }
+
+    #[test]
+    fn complete_cookie_wins_load_order() {
+        // 环境残缺、文件完整：文件赢；反过来环境完整也赢；全残缺退回第一个。
+        let (src, c) = pick_complete_cookie([
+            ("env", Some("NMTID=x; __csrf=y".to_string())),
+            ("wy_file", Some("MUSIC_U=abc; __csrf=z".to_string())),
+            ("platform", None),
+        ]);
+        assert_eq!(src, "wy_file");
+        assert!(has_music_u(c.as_deref()));
+        let (src, _) = pick_complete_cookie([
+            ("env", Some("MUSIC_U=abc".to_string())),
+            ("wy_file", Some("NMTID=x".to_string())),
+        ]);
+        assert_eq!(src, "env");
+        let (src, c) = pick_complete_cookie([
+            ("env", Some("NMTID=x".to_string())),
+            ("wy_file", Some("NMTID=y".to_string())),
+        ]);
+        assert_eq!(src, "env");
+        assert_eq!(c.as_deref(), Some("NMTID=x"));
+        assert_eq!(cookie_keys(Some("MUSIC_U=abc; __csrf=z")), vec!["MUSIC_U", "__csrf"]);
+        assert!(cookie_keys(None).is_empty());
         assert_eq!(url_encode_component("a b+c"), "a%20b%2Bc");
         assert_eq!(merge_cookie_pairs(&[], None), "");
     }
