@@ -1209,51 +1209,78 @@ fn golden_code(platform: &str) -> Option<&'static str> {
         _ => None,
     }
 }
-fn golden_word(internal: &str) -> &'static str {
+fn golden_ladder(internal: &str) -> Vec<&'static str> {
+    // 金标降档梯子与软件一致：master→flac24bit→flac→320k→128k，串行逐档试。
     match internal {
-        "master" => "flac24bit",
+        "master" => vec!["master", "flac24bit", "flac", "320k", "128k"],
+        "flac" => vec!["flac", "320k", "128k"],
+        "320k" => vec!["320k", "128k"],
+        _ => vec!["128k"],
+    }
+}
+fn golden_actual(word: &str, qual: &str) -> &'static str {
+    match qual {
+        "master" => "master",
+        "flac24bit" | "hires" => "flac24bit",
         "flac" => "flac",
         "320k" => "320k",
-        _ => "128k",
+        "128k" => "128k",
+        _ => match word { "master" => "master", "flac24bit" => "flac24bit", "flac" => "flac", "320k" => "320k", _ => "128k" },
     }
 }
 
 impl App {
-    /// 金标网关上游取链：GET /api/v0/url/{code}/{id}/{word}?key=卡密，完整链才交。
-    async fn golden_resolve(&self, platform: &str, track_id: &str, internal: &str)
+    /// 金标全面对齐：wy/mg/kw/kg 全通道、音质梯子串行、默认空卡密形态先行，
+    /// 带歌名歌手曲长元数据；完整链即停，temp/占位拒绝。
+    async fn golden_resolve(&self, platform: &str, track_id: &str, internal: &str,
+        title: Option<&str>, artist: Option<&str>, duration: Option<i64>)
         -> (Option<Chain>, Vec<String>) {
-        let (Some(base), Some(key), Some(code)) =
-            (self.golden_base.as_deref(), self.golden_key.as_deref(), golden_code(platform))
+        let (Some(base), Some(code)) = (self.golden_base.as_deref(), golden_code(platform))
         else {
-            return (None, vec!["golden not_configured".into()]);
+            return (None, vec!["golden not_applicable".into()]);
         };
         let id = track_id.split('|').next().unwrap_or(track_id);
-        let url = format!("{}/api/v0/url/{code}/{}/{}",
-            base.trim_end_matches('/'), id, golden_word(internal));
-        let resp = self.http.get(&url).query(&[("key", key)])
-            .header("User-Agent", UA).send().await;
-        let resp = match resp {
-            Ok(r) => r,
-            Err(e) => return (None, vec![format!("golden net_err {e}")]),
-        };
-        let status = resp.status().as_u16();
-        let body: serde_json::Value = resp.json().await.unwrap_or_default();
-        let code2 = body.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
-        let link = body.get("data").and_then(|v| v.as_str()).unwrap_or("");
-        let qual = body.pointer("/ext/qual").and_then(|v| v.as_str()).unwrap_or("");
-        if status != 200 || !(code2 == 0 || code2 == 200) || !link.starts_with("http")
-            || qual == "temp" || link.contains("error") {
-            return (None, vec![format!("golden http={status} code={code2} qual={qual} no_complete")]);
+        let mut keys: Vec<Option<String>> = Vec::new();
+        for k in [None, self.golden_key.clone(), self.app_token.clone(), self.public_token.clone()] {
+            if !keys.contains(&k) { keys.push(k); }
         }
-        let size = self.probe_size(link).await;
-        let expi = body.pointer("/ext/expi").and_then(|v| v.as_i64()).unwrap_or(0);
-        (Some(Chain { url: link.to_string(), qual: internal_static(internal),
-            trial: false, expi, size }),
-         vec![format!("golden ok qual={qual} bytes={size}")])
+        let mut diag = Vec::new();
+        for word in golden_ladder(internal) {
+            let url = format!("{}/api/v0/url/{code}/{}/{}",
+                base.trim_end_matches('/'), id, word);
+            for key in &keys {
+                let mut req = self.http.get(&url).header("User-Agent", UA);
+                if let Some(t) = title.filter(|t| !t.trim().is_empty()) { req = req.query(&[("title", t)]); }
+                if let Some(a) = artist.filter(|a| !a.trim().is_empty()) { req = req.query(&[("artist", a)]); }
+                if let Some(d) = duration.filter(|d| *d > 0) { req = req.query(&[("duration", d.to_string())]); }
+                if let Some(k) = key { req = req.header("X-Request-Key", k).query(&[("key", k)]); }
+                let resp = match req.send().await {
+                    Ok(r) => r,
+                    Err(e) => { diag.push(format!("golden {word} net_err {e}")); continue; }
+                };
+                let status = resp.status().as_u16();
+                let body: serde_json::Value = resp.json().await.unwrap_or_default();
+                let code2 = body.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
+                let link = body.get("data").and_then(|v| v.as_str()).unwrap_or("");
+                let qual = body.pointer("/ext/qual").and_then(|v| v.as_str()).unwrap_or("");
+                if status != 200 || !(code2 == 0 || code2 == 200) || !link.starts_with("http")
+                    || qual == "temp" || link.contains("error") {
+                    diag.push(format!("golden {word} http={status} code={code2} qual={qual} no_complete"));
+                    continue;
+                }
+                let size = self.probe_size(link).await;
+                let chain = Chain { url: link.to_string(), qual: golden_actual(word, qual),
+                    trial: false, expi: body.pointer("/ext/expi").and_then(|v| v.as_i64()).unwrap_or(0), size };
+                if !complete(&chain, duration) {
+                    diag.push(format!("golden {word} qual={qual} bytes={size} incomplete"));
+                    continue;
+                }
+                diag.push(format!("golden ok {word} qual={qual} bytes={size}"));
+                return (Some(chain), diag);
+            }
+        }
+        (None, diag)
     }
-}
-fn internal_static(internal: &str) -> &'static str {
-    match internal { "master" => "master", "flac" => "flac", "320k" => "320k", _ => "128k" }
 }
 
 fn header_key(headers: &HeaderMap) -> Option<&str> {
@@ -1286,14 +1313,14 @@ async fn resolve_handler(
         );
     };
     let t0 = Instant::now();
-    let (mut resolved, mut detail) = app.resolve(&req.platform, &req.track_id, internal, req.duration_seconds).await;
-    // 原平台没完整链先走金标网关上游（原版优先），网关也没链最后才跨源兜底。
-    if resolved.as_ref().is_none_or(|c| c.trial || !complete(c, req.duration_seconds)) {
-        let (golden, gdiag) = app.golden_resolve(&req.platform, &req.track_id, internal).await;
-        detail.extend(gdiag);
-        if let Some(g) = golden.filter(|c| complete(c, req.duration_seconds)) {
-            resolved = Some(g);
-        }
+    // 全面金标串行：金标网关第一（wy/mg/kw/kg 梯子逐档），自有原平台第二，跨源最后兜底。
+    let (golden, mut detail) = app.golden_resolve(&req.platform, &req.track_id, internal,
+        req.title.as_deref(), req.artist.as_deref(), req.duration_seconds).await;
+    let mut resolved = golden;
+    if resolved.is_none() {
+        let (own, odiag) = app.resolve(&req.platform, &req.track_id, internal, req.duration_seconds).await;
+        detail.extend(odiag);
+        resolved = own;
     }
     let need_cross = resolved.as_ref().is_none_or(|c| c.trial || !complete(c, req.duration_seconds));
     if need_cross {
@@ -1917,7 +1944,9 @@ async fn main() {
         probe: Mutex::new(ProbeCache::default()),
         public_token: std::env::var("PUBLIC_TOKEN").ok().filter(|s| !s.is_empty()),
         app_token: std::env::var("APP_TOKEN").ok().filter(|s| !s.is_empty()),
-        golden_base: std::env::var("GOLDEN_GATEWAY_BASE").ok().filter(|s| !s.is_empty()),
+        // 金标网关地址出厂预置（remote/config.json 与 App 构建默认值同源），环境变量可覆盖；卡密无预置
+        golden_base: Some(std::env::var("GOLDEN_GATEWAY_BASE").ok().filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "https://c.wwwweb.top".to_string())),
         golden_key: std::env::var("GOLDEN_GATEWAY_KEY").ok().filter(|s| !s.is_empty()),
         rate: Mutex::new(HashMap::new()),
         started: Instant::now(),
@@ -1994,8 +2023,10 @@ mod tests {
         assert_eq!(golden_code("netease"), Some("wy"));
         assert_eq!(golden_code("kugou"), Some("kg"));
         assert_eq!(golden_code("qq"), None);
-        assert_eq!(golden_word("master"), "flac24bit");
-        assert_eq!(golden_word("128k"), "128k");
+        assert_eq!(golden_ladder("master"), ["master", "flac24bit", "flac", "320k", "128k"]);
+        assert_eq!(golden_ladder("flac"), ["flac", "320k", "128k"]);
+        assert_eq!(golden_ladder("128k"), ["128k"]);
+        assert_eq!(golden_actual("flac", "hires"), "flac24bit");
     }
 
     #[test]
