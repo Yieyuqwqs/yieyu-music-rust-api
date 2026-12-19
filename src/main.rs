@@ -4,8 +4,9 @@
 //! 不抄任何 AGPL 代码。
 
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Path, Query, Request, State},
     http::{header, HeaderMap, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Json, Response},
     routing::{get, post},
     Router,
@@ -342,10 +343,10 @@ fn load_platform_cookie(platform: &str) -> Option<String> {
     ]).1
 }
 
-// ---------- 歌曲真实字节缓存（只服务端，封顶淘汰） ----------
-// 解析拿到完整链后后台下载全字节落盘；重播直接回服务器缓存地址，
-// 没 VIP/直链过期也能播。试听/占位链不缓存，字节数对不上不落盘。
-// 封顶默认 2GB（约200首），超了按最久没播淘汰；SONG_CACHE_MAX_BYTES 可调。
+// ---------- 歌曲真实字节永久存储（只服务端，不淘汰） ----------
+// 解析拿到完整链后后台下载全字节落盘永久保存；重播直接回服务器存储地址，
+// 没 VIP/直链过期也能播。试听/占位链不存，字节数对不上不落盘。
+// 不封顶、不按最久没播淘汰，只受服务器剩余存储限制；旧 song-cache 目录兼容不丢已存歌曲。
 
 #[derive(Clone, Serialize, Deserialize)]
 struct CacheMeta {
@@ -370,9 +371,8 @@ impl SongCache {
         let dir = std::env::var("SONG_CACHE_DIR").ok().filter(|s| !s.is_empty())
             .unwrap_or_else(|| "/opt/yieyu-music-rust-api/song-cache".to_string());
         let _ = std::fs::create_dir_all(&dir);
-        let max_bytes = std::env::var("SONG_CACHE_MAX_BYTES").ok()
-            .and_then(|s| s.parse::<i64>().ok()).filter(|v| *v > 0)
-            .unwrap_or(2_000_000_000);
+        // 永久存不封顶：max_bytes=0 表示无上限，状态接口照此回报。
+        let max_bytes = 0;
         Self { dir, max_bytes, hits: Mutex::new(0), downloading: Mutex::new(Default::default()) }
     }
     fn id(platform: &str, track_id: &str, internal_quality: &str) -> String {
@@ -408,28 +408,11 @@ impl SongCache {
         let entries = self.entries();
         (entries.len(), entries.iter().map(|(_, m)| m.bytes).sum(), *self.hits.lock().await)
     }
-    fn evict(&self, keep_id: &str) {
-        let entries: Vec<(String, i64, i64)> = self.entries().into_iter()
-            .map(|(id, m)| (id, m.bytes, m.last_access)).collect();
-        for id in evict_plan(entries, self.max_bytes, keep_id) {
-            let _ = std::fs::remove_file(self.bin_path(&id));
-            let _ = std::fs::remove_file(self.meta_path(&id));
-        }
-    }
 }
 
-/// 超封顶时按最久没播淘汰，刚存的 keep 不淘汰。纯函数方便单测。
-pub fn evict_plan(mut entries: Vec<(String, i64, i64)>, max_bytes: i64, keep_id: &str) -> Vec<String> {
-    let mut total: i64 = entries.iter().map(|(_, b, _)| *b).sum();
-    entries.sort_by_key(|(_, _, last)| *last);
-    let mut out = vec![];
-    for (id, bytes, _) in entries {
-        if total <= max_bytes { break; }
-        if id == keep_id { continue; }
-        total -= bytes;
-        out.push(id);
-    }
-    out
+/// 永久存：无论总量多大都不淘汰任何已存歌曲。纯函数方便单测锁死这条。
+pub fn evict_plan(_entries: Vec<(String, i64, i64)>, _max_bytes: i64, _keep_id: &str) -> Vec<String> {
+    vec![]
 }
 
 /// Range 头解析：bytes=start-end / start- / -suffix。回闭区间。
@@ -466,6 +449,11 @@ pub struct App {
     /// 服务内限流：公网直达形态，鉴权+限流都在服务内，不套代理转发。
     rate: Mutex<HashMap<String, (Instant, u32)>>,
     rate_per_minute: u32,
+    /// 缓存签名短链密钥：环境变量优先，缺省每启动随机（短链2小时，重启失效可接受）。
+    sign_secret: String,
+    /// 缓存拉流全局并发帽32；每把客人钥匙并发在 stream_counts 里单独帽2。
+    stream_sem: Arc<tokio::sync::Semaphore>,
+    stream_counts: Arc<Mutex<HashMap<String, u32>>>,
     started: Instant,
     stats: Mutex<Stats>,
     logs: Mutex<Vec<LogEntry>>,
@@ -477,16 +465,17 @@ impl App {
     async fn platform_cookie(&self, platform: &str) -> Option<String> {
         self.cookies.lock().await.get(platform).cloned()
     }
-    async fn allow(&self, key: &str) -> bool {
+    /// 限流键是钥匙id（不是明文钥匙），上限用这把钥匙自己的额度。
+    async fn allow(&self, kid: &str, limit: u32) -> bool {
         let mut rate = self.rate.lock().await;
         let entry = rate
-            .entry(key.to_string())
+            .entry(kid.to_string())
             .or_insert((Instant::now(), 0));
         if entry.0.elapsed() >= Duration::from_secs(60) {
             *entry = (Instant::now(), 0);
         }
         entry.1 += 1;
-        entry.1 <= self.rate_per_minute.max(1)
+        entry.1 <= limit.max(1)
     }
 }
 
@@ -533,10 +522,10 @@ struct Envelope {
     detail: Vec<String>,
 }
 
-fn fail(status: StatusCode, code: &'static str, message: &str) -> (StatusCode, Json<Envelope>) {
+fn fail(status: StatusCode, code: &'static str, message: &str) -> (StatusCode, Envelope) {
     (
         status,
-        Json(Envelope {
+        Envelope {
             ok: false,
             stream: None,
             error: Some(ErrorOut {
@@ -544,7 +533,7 @@ fn fail(status: StatusCode, code: &'static str, message: &str) -> (StatusCode, J
                 message: message.to_string(),
             }),
             detail: vec![],
-        }),
+        },
     )
 }
 
@@ -1380,6 +1369,26 @@ pub fn complete(chain: &Chain, duration: Option<i64>) -> bool {
     }
 }
 
+/// 请求日志刷终端：只记方法/路径/状态/耗时，查询串不记（里面可能带密钥）。
+async fn request_log(req: Request, next: Next) -> Response {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let started = Instant::now();
+    let resp = next.run(req).await;
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) + 8 * 3600;
+    eprintln!(
+        "[{:02}:{:02}:{:02}] {} {} {} {}ms",
+        secs / 3600 % 24,
+        secs / 60 % 60,
+        secs % 60,
+        method,
+        path,
+        resp.status().as_u16(),
+        started.elapsed().as_millis()
+    );
+    resp
+}
+
 async fn health() -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "ok": true,
@@ -1584,12 +1593,30 @@ async fn resolve_handler(
     headers: HeaderMap,
     Json(req): Json<ResolveReq>,
 ) -> (StatusCode, Json<Envelope>) {
-    let Some((_limit, _kid)) = app.resolve_auth(header_key(&headers)).await else {
+    let (status, env) = resolve_core(&app, &headers, header_key(&headers).map(str::to_string), req).await;
+    (status, Json(env))
+}
+
+/// 解析核心：自有协议与 LX 兼容口共用同一条链（缓存→金标→原平台→跨源），不各写一份漂移。
+async fn resolve_core(
+    app: &Arc<App>,
+    headers: &HeaderMap,
+    key: Option<String>,
+    req: ResolveReq,
+) -> (StatusCode, Envelope) {
+    let Some(auth) = app.resolve_auth(key.as_deref()).await else {
         return fail(StatusCode::UNAUTHORIZED, "YIEYU_UNAUTHORIZED", "密钥不对");
     };
-    if !app.allow(header_key(&headers).unwrap_or("anon")).await {
+    // 每钥匙限流：键是钥匙id，上限是这把钥匙自己的额度（修旧版丢弃 _limit 的 bug）。
+    if !app.allow(&auth.kid, auth.limit).await {
         return fail(StatusCode::TOO_MANY_REQUESTS, "YIEYU_RATE_LIMITED", "请求太频");
     }
+    if !app.count_resolve(&auth).await {
+        return fail(StatusCode::TOO_MANY_REQUESTS, "YIEYU_DAILY_LIMITED", "今日次数到顶");
+    }
+    // 客人音质封顶 high，母带/无损只给主人。
+    let mut req = req;
+    req.quality = guest_capped_quality(&auth.role, &req.quality).to_string();
     if !matches!(req.platform.as_str(), "netease" | "kuwo" | "kugou" | "migu" | "qq" | "bilibili") {
         return fail(
             StatusCode::BAD_REQUEST,
@@ -1612,16 +1639,18 @@ async fn resolve_handler(
         app.cache.touch(&cache_id, &meta);
         let host = headers.get(header::HOST).and_then(|v| v.to_str().ok())
             .unwrap_or("47.93.170.110:18083");
-        let key = header_key(&headers).unwrap_or("");
+        // 签名短链2小时：地址里只有钥匙id+过期+签名，真钥匙不出查询串。
+        let exp = now_secs() + 7200;
+        let sig = cache_sig(&app.sign_secret, &cache_id, &auth.kid, exp);
         let detail = vec![format!("cache_hit=true bytes={} qual={}", meta.bytes, meta.quality)];
         app.record(&req.platform, &req.quality, true, t0.elapsed().as_millis() as u64,
             meta.bytes, req.title.as_deref().unwrap_or(""), &detail).await;
-        return (StatusCode::OK, Json(Envelope {
+        return (StatusCode::OK, Envelope {
             ok: true,
             stream: Some(StreamOut {
                 headers: Default::default(),
-                url: format!("http://{host}/yieyu/v1/cache/{cache_id}?key={}",
-                    url_encode_component(key)),
+                url: format!("http://{host}/yieyu/v1/cache/{cache_id}?kid={}&exp={exp}&sig={sig}",
+                    url_encode_component(&auth.kid)),
                 quality: meta.quality.clone(),
                 trial: false,
                 expires_in_seconds: 0,
@@ -1629,7 +1658,7 @@ async fn resolve_handler(
             }),
             error: None,
             detail,
-        }));
+        });
     }
     // 金标第一（403多形态重试）；金标拿不到自有原平台第二，跨源最后兜底，默认能用不冒充原版。
     let (mut resolved, mut detail) = app.golden_resolve(&req.platform, &req.track_id, internal,
@@ -1653,9 +1682,10 @@ async fn resolve_handler(
     app.record(&req.platform, &req.quality, resolved.is_some(), t0.elapsed().as_millis() as u64,
         resolved.as_ref().map(|c| c.size).unwrap_or(0),
         req.title.as_deref().unwrap_or(""), &detail).await;
-    // 完整链后台存真实字节，不挡首播；下次重播走缓存。
-    if let Some(chain) = resolved.clone().filter(|c| !c.trial && c.size > 0
-        && c.size <= app.cache.max_bytes && complete(c, req.duration_seconds)) {
+    // 完整链后台永久存真实字节，不挡首播、不封顶；下次重播走本地存储。
+    // 客人钥匙不触发永久存：永久存+公网等于任何人能把硬盘塞满，只主人能存。
+    if let Some(chain) = resolved.clone().filter(|c| !auth.is_guest() && !c.trial && c.size > 0
+        && complete(c, req.duration_seconds)) {
         let app2 = app.clone();
         let (platform, track_id, title) = (req.platform.clone(), req.track_id.clone(),
             req.title.clone().unwrap_or_default());
@@ -1666,7 +1696,7 @@ async fn resolve_handler(
     match resolved {
         Some(chain) => (
             StatusCode::OK,
-            Json(Envelope {
+            Envelope {
                 ok: true,
                 stream: Some(StreamOut {
                     headers: stream_headers(&chain.url),
@@ -1678,11 +1708,11 @@ async fn resolve_handler(
                 }),
                 error: None,
                 detail,
-            }),
+            },
         ),
         None => (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(Envelope {
+            Envelope {
                 ok: false,
                 stream: None,
                 error: Some(ErrorOut {
@@ -1690,8 +1720,98 @@ async fn resolve_handler(
                     message: "没拿到能播的链（账号权益/地区）".into(),
                 }),
                 detail,
-            }),
+            },
         ),
+    }
+}
+
+/// LX 二字码 → 自有平台名。软件自定义网关只发 wy/kg/kw，tx/mg/bi 是落雪脚本同形一并认。
+fn lx_platform(code: &str) -> Option<&'static str> {
+    match code {
+        "wy" => Some("netease"),
+        "kg" => Some("kugou"),
+        "kw" => Some("kuwo"),
+        "tx" => Some("qq"),
+        "mg" => Some("migu"),
+        "bi" => Some("bilibili"),
+        _ => None,
+    }
+}
+
+/// LX 音质词 → 自有音质词。flac24bit 与 flac 同走 lossless 梯子（内部从 flac 起试）。
+fn lx_quality(word: &str) -> Option<&'static str> {
+    match word {
+        "master" => Some("studio"),
+        "flac24bit" | "flac" => Some("lossless"),
+        "320k" => Some("high"),
+        "128k" => Some("standard"),
+        _ => None,
+    }
+}
+
+/// 自有报档词 → LX ext.qual 词，不冒充：lossless 只报 flac 不报 flac24bit。
+fn lx_qual_name(own: &str) -> &'static str {
+    match own {
+        "studio" => "master",
+        "lossless" => "flac",
+        "high" => "320k",
+        _ => "128k",
+    }
+}
+
+/// LX 兼容口：软件自定义网关填本服务地址（如 Termux http://127.0.0.1:1102）时走这条。
+/// GET /api/v0/url/{wy|kg|kw|tx|mg|bi}/{id}/{master|flac24bit|flac|320k|128k}
+///   ?title=&artist=&duration=&key=，密钥也可走 X-Request-Key 头（软件默认形态）。
+/// 没设 PUBLIC_TOKEN 时不验密钥（Termux 本机默认就能用，软件卡密框随便填什么都过）；
+/// 设了就按 resolve_auth 验主密钥/APP_TOKEN/分发密钥。响应 LX 形态 {code,msg,data,ext:{qual,expi}}。
+async fn lx_url_handler(
+    State(app): State<Arc<App>>,
+    Path((source, id, quality)): Path<(String, String, String)>,
+    Query(q): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let lx_fail = |status: StatusCode, code: i64, msg: &str| {
+        (status, Json(serde_json::json!({ "code": code, "msg": msg, "data": null })))
+    };
+    let Some(platform) = lx_platform(&source) else {
+        return lx_fail(StatusCode::OK, 400, "平台不支持");
+    };
+    let Some(own_q) = lx_quality(&quality) else {
+        return lx_fail(StatusCode::OK, 400, "音质词不对");
+    };
+    let key = headers.get("x-request-key").and_then(|v| v.to_str().ok()).map(str::to_string)
+        .or_else(|| header_key(&headers).map(str::to_string))
+        .or_else(|| q.get("key").cloned());
+    let req = ResolveReq {
+        platform: platform.to_string(),
+        track_id: id,
+        quality: own_q.to_string(),
+        duration_seconds: q.get("duration").and_then(|v| v.parse::<i64>().ok()).filter(|v| *v > 0),
+        title: q.get("title").cloned(),
+        artist: q.get("artist").cloned(),
+    };
+    let (status, env) = resolve_core(&app, &headers, key, req).await;
+    match env.stream {
+        Some(stream) => (StatusCode::OK, Json(serde_json::json!({
+            "code": 0,
+            "msg": "ok",
+            "data": stream.url,
+            "ext": {
+                "qual": if stream.trial { "temp" } else { lx_qual_name(&stream.quality) },
+                "expi": stream.expires_in_seconds,
+            },
+        }))),
+        // 鉴权/限流原样透 HTTP 码让软件梯子立即停；没链回 200+code=503 让梯子降档继续试。
+        None => {
+            let msg = env.error.map(|e| e.message).unwrap_or_else(|| "没拿到能播的链".into());
+            let code = status.as_u16() as i64;
+            let http = if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::TOO_MANY_REQUESTS) {
+                status
+            } else {
+                StatusCode::OK
+            };
+            lx_fail(http, code, &msg)
+        }
     }
 }
 
@@ -1704,9 +1824,9 @@ impl App {
             let mut ing = self.cache.downloading.lock().await;
             if !ing.insert(id.clone()) { return; }
         }
-        let done = self.cache_download(&id, &platform, &track_id, &title, &chain).await;
+        let _done = self.cache_download(&id, &platform, &track_id, &title, &chain).await;
         self.cache.downloading.lock().await.remove(&id);
-        if done { self.cache.evict(&id); }
+        // 永久存：落盘后不淘汰任何已存歌曲。
     }
     async fn cache_download(&self, id: &str, platform: &str, track_id: &str,
         title: &str, chain: &Chain) -> bool {
@@ -1726,7 +1846,7 @@ impl App {
                     use std::io::Write;
                     if file.write_all(&chunk).is_err() { let _ = std::fs::remove_file(&tmp); return false; }
                     written += chunk.len() as i64;
-                    if written > self.cache.max_bytes { let _ = std::fs::remove_file(&tmp); return false; }
+                    if written > chain.size { let _ = std::fs::remove_file(&tmp); return false; }
                 }
                 Ok(None) => break,
                 Err(_) => { let _ = std::fs::remove_file(&tmp); return false; }
@@ -1747,24 +1867,81 @@ impl App {
     }
 }
 
-/// 缓存字节回放：鉴权（header 或 ?key=，播放器带不了头）+ Range 拖进度。
+/// 拉流并发守卫：流结束/断开时自动释放全局名额和每钥匙计数。
+struct StreamGuard {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    counts: Arc<Mutex<HashMap<String, u32>>>,
+    kid: String,
+}
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        if let Ok(mut c) = self.counts.try_lock() {
+            if let Some(n) = c.get_mut(&self.kid) { *n = n.saturating_sub(1); }
+        }
+    }
+}
+
+/// 缓存文件流式发送：64KB一块读一块发，整首歌不再读进内存。
+struct FileChunkStream {
+    file: tokio::fs::File,
+    remaining: u64,
+    _guard: StreamGuard,
+}
+impl futures_core::Stream for FileChunkStream {
+    type Item = Result<axum::body::Bytes, std::io::Error>;
+    fn poll_next(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>)
+        -> std::task::Poll<Option<Self::Item>> {
+        use tokio::io::AsyncRead;
+        if self.remaining == 0 { return std::task::Poll::Ready(None); }
+        let want = self.remaining.min(65536) as usize;
+        let mut buf = vec![0u8; want];
+        let mut read_buf = tokio::io::ReadBuf::new(&mut buf);
+        match std::pin::Pin::new(&mut self.file).poll_read(cx, &mut read_buf) {
+            std::task::Poll::Ready(Ok(())) => {
+                let n = read_buf.filled().len();
+                if n == 0 { self.remaining = 0; return std::task::Poll::Ready(None); }
+                self.remaining -= n as u64;
+                buf.truncate(n);
+                std::task::Poll::Ready(Some(Ok(axum::body::Bytes::from(buf))))
+            }
+            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Some(Err(e))),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+/// 缓存字节回放：签名短链（kid+exp+sig，2小时）优先，旧 ?key=/header 形态兼容；
+/// Range 拖进度，流式发送，全局并发32、每把客人钥匙并发2、客人每日2GB。
 async fn cache_handler(
     State(app): State<Arc<App>>,
     Path(id): Path<String>,
     Query(q): Query<HashMap<String, String>>,
     headers: HeaderMap,
 ) -> Response {
-    let key = header_key(&headers).map(str::to_string).or_else(|| q.get("key").cloned());
-    if app.resolve_auth(key.as_deref()).await.is_none() {
-        return (StatusCode::UNAUTHORIZED, "密钥不对").into_response();
-    }
     if id.len() != 64 || !id.chars().all(|c| c.is_ascii_hexdigit()) {
         return (StatusCode::BAD_REQUEST, "缓存id不对").into_response();
     }
+    // 身份：带 sig 走签名验（篡改/过期403，吊销后 kid_alive 挡）；不带走旧钥匙形态。
+    let (kid, role) = if let Some(sig) = q.get("sig") {
+        let kid = q.get("kid").cloned().unwrap_or_default();
+        let exp: i64 = q.get("exp").and_then(|v| v.parse().ok()).unwrap_or(0);
+        if !cache_sig_ok(&app.sign_secret, &id, &kid, exp, sig, now_secs()) {
+            return (StatusCode::FORBIDDEN, "签名不对或过期").into_response();
+        }
+        match app.kid_alive(&kid).await {
+            Some(role) => (kid, role),
+            None => return (StatusCode::FORBIDDEN, "钥匙已吊销或过期").into_response(),
+        }
+    } else {
+        let key = header_key(&headers).map(str::to_string).or_else(|| q.get("key").cloned());
+        match app.resolve_auth(key.as_deref()).await {
+            Some(a) => (a.kid, a.role),
+            None => return (StatusCode::UNAUTHORIZED, "密钥不对").into_response(),
+        }
+    };
     let Some(meta) = app.cache.lookup(&id) else {
         return (StatusCode::NOT_FOUND, "缓存里没有").into_response();
     };
-    app.cache.touch(&id, &meta);
     let total = meta.bytes as u64;
     let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok())
         .and_then(|h| parse_range(h, total));
@@ -1772,18 +1949,35 @@ async fn cache_handler(
         Some((s, e)) => (s, e, StatusCode::PARTIAL_CONTENT),
         None => (0, total - 1, StatusCode::OK),
     };
-    let len = (end - start + 1) as usize;
-    let mut buf = vec![0u8; len];
-    {
-        use std::io::{Read, Seek, SeekFrom};
-        let Ok(mut f) = std::fs::File::open(app.cache.bin_path(&id)) else {
-            return (StatusCode::NOT_FOUND, "缓存文件没了").into_response();
-        };
-        if f.seek(SeekFrom::Start(start)).is_err() || f.read_exact(&mut buf).is_err() {
-            return (StatusCode::INTERNAL_SERVER_ERROR, "缓存读失败").into_response();
-        }
+    let len = end - start + 1;
+    if !app.charge_bytes(&kid, &role, len).await {
+        return (StatusCode::TOO_MANY_REQUESTS, "今日流量到顶").into_response();
     }
-    let mut resp = (status, buf).into_response();
+    // 并发帽：全局32先占，每把客人钥匙最多2条同时拉。
+    let Ok(permit) = app.stream_sem.clone().try_acquire_owned() else {
+        return (StatusCode::TOO_MANY_REQUESTS, "拉流并发到顶").into_response();
+    };
+    if role == "guest" {
+        let mut counts = app.stream_counts.lock().await;
+        let n = counts.entry(kid.clone()).or_insert(0);
+        if *n >= 2 {
+            return (StatusCode::TOO_MANY_REQUESTS, "这把钥匙拉流并发到顶").into_response();
+        }
+        *n += 1;
+    }
+    let guard = StreamGuard { _permit: permit, counts: app.stream_counts.clone(), kid: kid.clone() };
+    let mut file = match tokio::fs::File::open(app.cache.bin_path(&id)).await {
+        Ok(f) => f,
+        Err(_) => return (StatusCode::NOT_FOUND, "缓存文件没了").into_response(),
+    };
+    use tokio::io::AsyncSeekExt;
+    if file.seek(std::io::SeekFrom::Start(start)).await.is_err() {
+        return (StatusCode::INTERNAL_SERVER_ERROR, "缓存读失败").into_response();
+    }
+    app.cache.touch(&id, &meta);
+    let stream = FileChunkStream { file, remaining: len, _guard: guard };
+    let mut resp = Response::new(axum::body::Body::from_stream(stream));
+    *resp.status_mut() = status;
     let h = resp.headers_mut();
     h.insert(header::CONTENT_TYPE, meta.content_type.parse().unwrap_or(
         header::HeaderValue::from_static("audio/mpeg")));
@@ -2165,9 +2359,40 @@ async fn keepalive(app: Arc<App>) {
 
 
 // ---------- 面板 admin + 密钥分发（主密钥鉴权，普通密钥只解析） ----------
+fn default_role() -> String { "guest".into() }
+fn default_daily() -> u64 { 600 }
+/// 一人一钥匙：role=guest 客人（音质封顶high、不触发永久存、每日600次/2GB）；
+/// role=owner 主人（全音质、可触发永久存）。旧 keys.json 无新字段时默认 guest/600。
 #[derive(Clone, Serialize, Deserialize)]
 struct ApiKey { id: String, name: String, hash: String, rate_per_minute: u32,
-    expires_at: i64, created_at: i64, revoked: bool, used_today: u64, used_day: i64 }
+    expires_at: i64, created_at: i64, revoked: bool, used_today: u64, used_day: i64,
+    #[serde(default = "default_role")] role: String,
+    #[serde(default = "default_daily")] daily_limit: u64,
+    #[serde(default)] bytes_today: u64,
+    #[serde(default)] bytes_day: i64 }
+
+/// 解析鉴权结果：kid 是限流/签名/计数的键，永不用明文钥匙当键。
+#[derive(Clone)]
+struct AuthInfo { limit: u32, kid: String, role: String, daily_limit: u64 }
+impl AuthInfo {
+    fn is_guest(&self) -> bool { self.role == "guest" }
+}
+
+/// 客人音质封顶 high：studio/lossless 请求降到 high，其余原样。纯函数单测锁死。
+pub fn guest_capped_quality<'a>(role: &str, quality: &'a str) -> &'a str {
+    match (role, quality) {
+        ("guest", "studio" | "lossless") => "high",
+        _ => quality,
+    }
+}
+
+/// 缓存签名短链：sig=sha256(密钥:缓存id:钥匙id:过期秒)，真钥匙不出查询串。
+pub fn cache_sig(secret: &str, cache_id: &str, kid: &str, exp: i64) -> String {
+    sha256_hex(format!("{secret}:{cache_id}:{kid}:{exp}").as_bytes())
+}
+pub fn cache_sig_ok(secret: &str, cache_id: &str, kid: &str, exp: i64, sig: &str, now: i64) -> bool {
+    exp > now && sig.len() == 64 && cache_sig(secret, cache_id, kid, exp) == sig
+}
 #[derive(Default)]
 struct Stats { total: u64, ok: u64, day: i64, today: u64, today_ok: u64 }
 #[derive(Clone, Serialize)]
@@ -2223,23 +2448,64 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
 impl App {
     fn master_ok(&self, key: Option<&str>) -> bool { self.token_ok(key) }
-    /// 解析鉴权：主密钥或未吊销未过期的分发密钥。回 (放行, 每分钟限流, 密钥id)。
-    async fn resolve_auth(&self, key: Option<&str>) -> Option<(u32, Option<String>)> {
-        if self.master_ok(key) { return Some((self.rate_per_minute, None)); }
+    /// 解析鉴权：主密钥/APP_TOKEN/未吊销未过期的分发密钥。
+    /// 只验身份不计数：计数只在解析入口做，拉流分段请求不刷次数、不写钥匙文件。
+    async fn resolve_auth(&self, key: Option<&str>) -> Option<AuthInfo> {
+        if self.public_token.is_none() {
+            // Termux 本机没设主密钥：默认就能用，身份记 anon（主人权限）。
+            return Some(AuthInfo { limit: self.rate_per_minute, kid: "anon".into(),
+                role: "owner".into(), daily_limit: 0 });
+        }
+        if self.master_ok(key) {
+            return Some(AuthInfo { limit: self.rate_per_minute, kid: "master".into(),
+                role: "owner".into(), daily_limit: 0 });
+        }
         if self.app_token.as_deref().is_some_and(|t| key == Some(t)) {
-            return Some((self.rate_per_minute, None));
+            return Some(AuthInfo { limit: self.rate_per_minute, kid: "app".into(),
+                role: "owner".into(), daily_limit: 0 });
         }
         let key = key?;
         let hash = sha256_hex(key.as_bytes());
-        let mut keys = self.keys.lock().await;
+        let keys = self.keys.lock().await;
         let now = now_secs();
-        let found = keys.iter_mut().find(|k| k.hash == hash && !k.revoked && k.expires_at > now)?;
-        let day = now / 86400;
-        if found.used_day != day { found.used_day = day; found.used_today = 0; }
-        found.used_today += 1;
-        let out = (found.rate_per_minute, Some(found.id.clone()));
+        let found = keys.iter().find(|k| k.hash == hash && !k.revoked && k.expires_at > now)?;
+        Some(AuthInfo { limit: found.rate_per_minute, kid: found.id.clone(),
+            role: found.role.clone(), daily_limit: found.daily_limit })
+    }
+    /// 每日解析计数：只对分发钥匙计，超 daily_limit 回 false。主人/主密钥 daily_limit=0 不封顶。
+    async fn count_resolve(&self, auth: &AuthInfo) -> bool {
+        if auth.daily_limit == 0 { return true; }
+        let mut keys = self.keys.lock().await;
+        let day = now_secs() / 86400;
+        let Some(k) = keys.iter_mut().find(|k| k.id == auth.kid) else { return false };
+        if k.used_day != day { k.used_day = day; k.used_today = 0; }
+        if k.used_today >= auth.daily_limit { return false; }
+        k.used_today += 1;
         save_keys(&keys);
-        Some(out)
+        true
+    }
+    /// 签名短链验钥匙id仍有效（吊销/过期后旧签名链立即作废）；master/app/anon 放行。
+    async fn kid_alive(&self, kid: &str) -> Option<String> {
+        match kid {
+            "master" | "app" | "anon" => Some("owner".into()),
+            _ => {
+                let keys = self.keys.lock().await;
+                let now = now_secs();
+                keys.iter().find(|k| k.id == kid && !k.revoked && k.expires_at > now)
+                    .map(|k| k.role.clone())
+            }
+        }
+    }
+    /// 客人每日拉流流量帽2GB：只记内存不写文件，重启清零（防批量下载够用）。
+    async fn charge_bytes(&self, kid: &str, role: &str, len: u64) -> bool {
+        if role != "guest" { return true; }
+        let mut keys = self.keys.lock().await;
+        let day = now_secs() / 86400;
+        let Some(k) = keys.iter_mut().find(|k| k.id == kid) else { return false };
+        if k.bytes_day != day { k.bytes_day = day; k.bytes_today = 0; }
+        if k.bytes_today.saturating_add(len) > 2_000_000_000 { return false; }
+        k.bytes_today += len;
+        true
     }
     async fn record(&self, platform: &str, quality: &str, ok: bool, ms: u64, bytes: i64,
         title: &str, detail: &[String]) {
@@ -2293,14 +2559,84 @@ async fn admin_status(State(app): State<Arc<App>>, headers: HeaderMap) -> (Statu
 }
 
 #[derive(Deserialize)]
-struct NewKey { name: String, rate_per_minute: Option<u32>, expires_days: Option<i64> }
+struct NewKey { name: String, rate_per_minute: Option<u32>, expires_days: Option<i64>,
+    role: Option<String>, daily_limit: Option<u64> }
+
+/// 一人一份预填落雪脚本：钥匙只进这一份，泄漏吊销这一把重发。
+/// 客人版只声明128k/320k（服务端封顶high），主人版全音质。模板与现行脚本同形，
+/// body 传对象（宿主自己 stringify，传字符串二次编码422的坑别再踩）。
+pub fn prefilled_script(name: &str, key: &str, base: &str, role: &str) -> String {
+    let qualitys = if role == "owner" { "['128k', '320k', 'flac', 'flac24bit']" }
+        else { "['128k', '320k']" };
+    format!(r#"/**
+ * @name 夜雨解析-{name}
+ * @description 夜雨自有解析 一人一钥匙预填 导入即用
+ * @version 2.0.0
+ * @author 夜雨
+ */
+const KEY = '{key}'
+const API = '{base}/yieyu/v1/resolve'
+const QUALITYS = {qualitys}
+const PLATFORM = {{ wy: 'netease', kg: 'kugou', kw: 'kuwo', tx: 'qq', mg: 'migu' }}
+const QUALITY = {{ flac24bit: 'studio', flac: 'lossless', '320k': 'high', '128k': 'standard' }}
+const {{ EVENT_NAMES, request, on, send }} = globalThis.lx
+const trackIdOf = (source, info) => {{
+  if (source === 'kg') return [info.hash, info.albumId || info.album_id].filter(Boolean).join('|')
+  if (source === 'mg') return [info.copyrightId, info.songmid || info.contentId].filter(Boolean).join('|')
+  return String(info.songmid || info.copyrightId || info.hash || info.id || '')
+}}
+const durationOf = (info) => {{
+  const direct = Number(info.duration || 0)
+  if (direct > 0) return Math.round(direct)
+  const parts = String(info.interval || '').split(':').map(Number)
+  return parts.length === 2 && parts.every(Number.isFinite) ? parts[0] * 60 + parts[1] : 0
+}}
+const musicUrl = (source, info, quality) => new Promise((resolve, reject) => {{
+  const trackId = trackIdOf(source, info)
+  if (!PLATFORM[source] || !trackId) return reject(new Error('平台或歌曲ID不对'))
+  request(API, {{
+    method: 'POST',
+    timeout: 19000,
+    headers: {{ 'Content-Type': 'application/json', 'x-yieyu-key': KEY }},
+    body: {{
+      platform: PLATFORM[source],
+      track_id: trackId,
+      quality: QUALITY[quality] || 'high',
+      duration_seconds: durationOf(info),
+      title: info.name || '',
+      artist: Array.isArray(info.singer) ? info.singer.join('/') : (info.singer || ''),
+    }},
+  }}, (err, resp) => {{
+    if (err) return reject(err)
+    let data = resp.body
+    try {{ data = typeof data === 'string' ? JSON.parse(data) : data }} catch (e) {{ return reject(new Error('服务端回了非JSON status=' + resp.statusCode)) }}
+    if (data && data.ok && data.stream && data.stream.url) return resolve(data.stream.url)
+    reject(new Error((data && data.error && data.error.message) || '夜雨解析没拿到能播的链'))
+  }})
+}})
+on(EVENT_NAMES.request, ({{ source, action, info }}) => {{
+  if (action !== 'musicUrl') return Promise.reject(new Error('暂不支持这个操作'))
+  return musicUrl(source, info.musicInfo, info.type)
+}})
+const src = (name) => ({{ name, type: 'music', actions: ['musicUrl'], qualitys: QUALITYS }})
+send(EVENT_NAMES.inited, {{
+  status: true,
+  openDevTools: false,
+  sources: {{
+    wy: src('网易云'), kg: src('酷狗'), kw: src('酷我'),
+    tx: src('QQ音乐'), mg: src('咪咕'),
+  }},
+}})
+"#)
+}
 
 async fn admin_keys_list(State(app): State<Arc<App>>, headers: HeaderMap) -> (StatusCode, Json<serde_json::Value>) {
     if !app.master_ok(header_key(&headers)) { return admin_fail(); }
     let keys = app.keys.lock().await;
     (StatusCode::OK, Json(serde_json::json!({"ok":true,"keys":keys.iter().map(|k| serde_json::json!({
         "id":k.id,"name":k.name,"rate_per_minute":k.rate_per_minute,"expires_at":k.expires_at,
-        "created_at":k.created_at,"revoked":k.revoked,"used_today":k.used_today})).collect::<Vec<_>>()})))
+        "created_at":k.created_at,"revoked":k.revoked,"used_today":k.used_today,
+        "role":k.role,"daily_limit":k.daily_limit,"bytes_today":k.bytes_today})).collect::<Vec<_>>()})))
 }
 
 async fn admin_keys_create(State(app): State<Arc<App>>, headers: HeaderMap, Json(req): Json<NewKey>)
@@ -2308,16 +2644,26 @@ async fn admin_keys_create(State(app): State<Arc<App>>, headers: HeaderMap, Json
     if !app.master_ok(header_key(&headers)) { return admin_fail(); }
     let plain = format!("yieyu_{}", rand_hex(24));
     let now = now_secs();
+    let role = if req.role.as_deref() == Some("owner") { "owner" } else { "guest" }.to_string();
     let entry = ApiKey { id: rand_hex(6), name: req.name.clone(), hash: sha256_hex(plain.as_bytes()),
         rate_per_minute: req.rate_per_minute.unwrap_or(30).clamp(1, 600),
         expires_at: now + req.expires_days.unwrap_or(30).clamp(1, 3650) * 86400,
-        created_at: now, revoked: false, used_today: 0, used_day: now / 86400 };
+        created_at: now, revoked: false, used_today: 0, used_day: now / 86400,
+        daily_limit: req.daily_limit.unwrap_or(if role == "owner" { 0 } else { 600 }),
+        role: role.clone(), bytes_today: 0, bytes_day: now / 86400 };
     let id = entry.id.clone();
     let mut keys = app.keys.lock().await;
     keys.push(entry);
     save_keys(&keys);
+    drop(keys);
+    // 建钥匙顺手生成一人一份预填脚本：地址取 PUBLIC_BASE_URL，缺省按请求 Host 拼。
+    let base = std::env::var("PUBLIC_BASE_URL").ok().filter(|v| !v.is_empty())
+        .unwrap_or_else(|| format!("http://{}",
+            headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("47.93.170.110:18083")));
+    let script = prefilled_script(&req.name, &plain, base.trim_end_matches('/'), &role);
     (StatusCode::OK, Json(serde_json::json!({"ok":true,"id":id,"name":req.name,"key":plain,
-        "claim_qr": format!("yieyu://claim?key={plain}")})))
+        "role":role,"claim_qr": format!("yieyu://claim?key={plain}"),
+        "script_filename": format!("yieyu-{}.js", req.name), "script": script})))
 }
 
 async fn admin_keys_revoke(State(app): State<Arc<App>>, headers: HeaderMap,
@@ -2491,11 +2837,16 @@ async fn main() {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(90),
+        sign_secret: std::env::var("CACHE_SIGN_SECRET").ok().filter(|s| !s.is_empty())
+            .unwrap_or_else(|| rand_hex(32)),
+        stream_sem: Arc::new(tokio::sync::Semaphore::new(32)),
+        stream_counts: Arc::new(Mutex::new(HashMap::new())),
     });
     tokio::spawn(keepalive(app.clone()));
     let router = Router::new()
         .route("/yieyu/v1/health", get(health))
         .route("/yieyu/v1/resolve", post(resolve_handler))
+        .route("/api/v0/url/{source}/{id}/{quality}", get(lx_url_handler))
         .route("/yieyu/v1/cache/{id}", get(cache_handler))
         .route("/yieyu/v1/accounts/netease/qr/start", post(qr_start))
         .route("/yieyu/v1/accounts/netease/qr/check", post(qr_check))
@@ -2513,6 +2864,7 @@ async fn main() {
         .route("/yieyu/v1/admin/cookies", get(admin_cookies_list).post(admin_cookies_set))
         .route("/yieyu/v1/admin/golden", get(admin_golden_list).post(admin_golden_set))
         .route("/yieyu/v1/admin/fill", get(admin_fill_page))
+        .layer(middleware::from_fn(request_log))
         .with_state(app);
     let addr = std::env::var("LISTEN_ADDR").unwrap_or_else(|_| "127.0.0.1:18081".into());
     let listener = tokio::net::TcpListener::bind(&addr).await.expect("bind");
@@ -2553,17 +2905,40 @@ mod tests {
     }
 
     #[test]
-    fn song_cache_evict_and_range() {
+    fn song_store_permanent_no_evict_and_range() {
         let entries = vec![
             ("a".to_string(), 600, 1), ("b".to_string(), 600, 2), ("c".to_string(), 600, 3),
         ];
-        assert_eq!(evict_plan(entries.clone(), 1200, "c"), ["a"]);
-        assert_eq!(evict_plan(entries, 500, "a"), ["b", "c"]);
+        // 永久存：超任何旧封顶也不淘汰。
+        assert!(evict_plan(entries.clone(), 1200, "c").is_empty());
+        assert!(evict_plan(entries.clone(), 500, "a").is_empty());
+        assert!(evict_plan(entries, 0, "a").is_empty());
         assert_eq!(parse_range("bytes=0-65535", 13_058_387), Some((0, 65535)));
         assert_eq!(parse_range("bytes=100-", 1000), Some((100, 999)));
         assert_eq!(parse_range("bytes=-50", 1000), Some((950, 999)));
         assert_eq!(parse_range("bytes=1000-", 1000), None);
         assert_eq!(SongCache::id("netease", "26598946", "320k").len(), 64);
+    }
+
+    #[test]
+    fn lx_compat_mapping() {
+        assert_eq!(lx_platform("wy"), Some("netease"));
+        assert_eq!(lx_platform("kg"), Some("kugou"));
+        assert_eq!(lx_platform("kw"), Some("kuwo"));
+        assert_eq!(lx_platform("tx"), Some("qq"));
+        assert_eq!(lx_platform("mg"), Some("migu"));
+        assert_eq!(lx_platform("bi"), Some("bilibili"));
+        assert_eq!(lx_platform("joox"), None);
+        assert_eq!(lx_quality("master"), Some("studio"));
+        assert_eq!(lx_quality("flac24bit"), Some("lossless"));
+        assert_eq!(lx_quality("flac"), Some("lossless"));
+        assert_eq!(lx_quality("320k"), Some("high"));
+        assert_eq!(lx_quality("128k"), Some("standard"));
+        assert_eq!(lx_quality("temp"), None);
+        assert_eq!(lx_qual_name("studio"), "master");
+        assert_eq!(lx_qual_name("lossless"), "flac");
+        assert_eq!(lx_qual_name("high"), "320k");
+        assert_eq!(lx_qual_name("standard"), "128k");
     }
 
     #[test]
@@ -2785,6 +3160,42 @@ mod tests {
         assert!(!QR_PAGE.contains("cdn."));
         assert!(QR_PAGE.contains("var QRCode"));
         assert!(QR_PAGE.contains("拿码失败"));
+    }
+
+    #[test]
+    fn guest_cap_and_signed_cache_link() {
+        // 客人封顶 high，主人全音质。
+        assert_eq!(guest_capped_quality("guest", "studio"), "high");
+        assert_eq!(guest_capped_quality("guest", "lossless"), "high");
+        assert_eq!(guest_capped_quality("guest", "high"), "high");
+        assert_eq!(guest_capped_quality("guest", "standard"), "standard");
+        assert_eq!(guest_capped_quality("owner", "studio"), "studio");
+        // 签名短链：对的过，改一个字符403口径，过期403口径，换钥匙id也不过。
+        let id = SongCache::id("netease", "26598946", "320k");
+        let sig = cache_sig("s3cret", &id, "kid123", 2000);
+        assert!(cache_sig_ok("s3cret", &id, "kid123", 2000, &sig, 1000));
+        let mut bad = sig.clone();
+        bad.replace_range(0..1, if &sig[0..1] == "a" { "b" } else { "a" });
+        assert!(!cache_sig_ok("s3cret", &id, "kid123", 2000, &bad, 1000));
+        assert!(!cache_sig_ok("s3cret", &id, "kid123", 2000, &sig, 2000));
+        assert!(!cache_sig_ok("s3cret", &id, "other", 2000, &sig, 1000));
+        assert!(!cache_sig_ok("wrong", &id, "kid123", 2000, &sig, 1000));
+    }
+
+    #[test]
+    fn prefilled_script_per_key() {
+        let guest = prefilled_script("小明", "yieyu_abc123", "http://47.93.170.110:18083", "guest");
+        assert!(guest.contains("const KEY = 'yieyu_abc123'"));
+        assert!(guest.contains("http://47.93.170.110:18083/yieyu/v1/resolve"));
+        assert!(guest.contains("QUALITYS = ['128k', '320k']"));
+        assert!(!guest.contains("flac24bit']"));
+        let owner = prefilled_script("夜雨", "yieyu_xyz", "http://127.0.0.1:1102", "owner");
+        assert!(owner.contains("'flac', 'flac24bit'"));
+        // 旧 keys.json 无 role/daily_limit 字段也能读，默认客人600。
+        let old: ApiKey = serde_json::from_str(
+            r#"{"id":"a1","name":"旧","hash":"h","rate_per_minute":30,"expires_at":9999999999,"created_at":1,"revoked":false,"used_today":0,"used_day":1}"#).unwrap();
+        assert_eq!(old.role, "guest");
+        assert_eq!(old.daily_limit, 600);
     }
 
     #[test]
