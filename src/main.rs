@@ -555,91 +555,59 @@ impl App {
 
     /// 酷狗取链：官方 getdata 形态（公开接口事实，自有实现，与咱 Go 自有版同形态）。
     /// track_id 形如 hash 或 hash|album_id，hash 本身定档；报档按 bitrate/大小算，不冒充。
-    /// getdata 被风控（err 30020）时退 playInfo 免费档。海外出口两路都被风控/限频，
+    /// playInfo 免费档优先少触发风控，没链才退 getdata。海外出口两路都被风控/限频，
     /// 北京出口验真字节。探不到总大小或占位片段不交链。
     async fn fetch_kugou(&self, id: &str, duration: Option<i64>) -> (Option<Chain>, String) {
         let (hash, album) = match id.split_once('|') {
             Some((h, a)) => (h.trim().to_lowercase(), a.trim().to_string()),
             None => (id.trim().to_lowercase(), "0".to_string()),
         };
-        let url = format!(
-            "https://www.kugou.com/yy/index.php?r=play/getdata&hash={hash}&album_id={album}&mid=1&platid=4&dfid=-"
-        );
+        // playInfo 优先：免费形态少触发风控，拿到完整链即停，不再打 getdata。
+        let url = format!("https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash={hash}");
         let mut diag = String::new();
-        if let Ok(resp) = self
-            .http
-            .get(&url)
-            .header("User-Agent", UA)
-            .header("Referer", "https://www.kugou.com/")
-            .send()
-            .await
-        {
+        if let Ok(resp) = self.http.get(&url).header("User-Agent", UA).header("Referer", "https://www.kugou.com/").send().await {
             let status = resp.status().as_u16();
             let body: serde_json::Value = resp.json().await.unwrap_or_default();
             let st = body.get("status").and_then(|v| v.as_i64()).unwrap_or(0);
-            let err = body.get("err_code").and_then(|v| v.as_i64()).unwrap_or(0);
-            let data = body.get("data").cloned().unwrap_or_default();
-            let link = ["play_url", "play_backup_url"]
-                .iter()
-                .filter_map(|k| data.get(k).and_then(|v| v.as_str()))
-                .find(|s| s.starts_with("http"))
-                .unwrap_or("")
-                .to_string();
+            let err = body.get("errcode").and_then(|v| v.as_i64()).unwrap_or(0);
+            let link = ["url", "backup_url"].iter().filter_map(|k| body.get(k).and_then(|v| v.as_str())).find(|s| s.starts_with("http")).unwrap_or("").to_string();
             if st == 1 && !link.is_empty() {
-                let bitrate = data.get("bitrate").and_then(|v| v.as_i64()).unwrap_or(0);
-                let size = self.probe_size(&link).await;
+                let bitrate = body.get("bitRate").and_then(|v| v.as_i64()).unwrap_or(0);
+                let mut size = body.get("fileSize").and_then(|v| v.as_i64()).unwrap_or(0);
+                if size == 0 { size = self.probe_size(&link).await; }
                 if size >= 512 * 1024 {
                     let qual = kugou_actual_quality(&link, bitrate, size, duration);
-                    return (
-                        Some(Chain { url: link, qual, trial: false, expi: 0, size }),
-                        format!("kugou getdata:http={status} status=1 url=ok bytes={size} actual={qual}"),
-                    );
+                    return (Some(Chain { url: link, qual, trial: false, expi: 0, size }),
+                        format!("kugou playInfo:http={status} status=1 url=ok bytes={size} actual={qual}"));
                 }
-                diag = format!("kugou getdata:http={status} status=1 placeholder bytes={size}");
+                diag = format!("kugou playInfo:http={status} status=1 placeholder bytes={size}");
             } else {
-                diag = format!("kugou getdata:http={status} status={st} err={err} url=null");
+                diag = format!("kugou playInfo:http={status} status={st} err={err} url=null");
             }
         } else {
-            diag = "kugou getdata:net_err".to_string();
+            diag = "kugou playInfo:net_err".to_string();
         }
-        // playInfo 兜底：只给免费档，按 bitRate/fileSize 报档。
-        let url = format!("https://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash={hash}");
-        let resp = self
-            .http
-            .get(&url)
-            .header("User-Agent", UA)
-            .header("Referer", "https://www.kugou.com/")
-            .send()
-            .await;
-        let Ok(resp) = resp else {
-            return (None, format!("{diag}; kugou playInfo:net_err"));
-        };
+        // getdata 兜底：playInfo 没链才打，少触发 SSA 风控。
+        let url = format!("https://www.kugou.com/yy/index.php?r=play/getdata&hash={hash}&album_id={album}&mid=1&platid=4&dfid=-");
+        let resp = self.http.get(&url).header("User-Agent", UA).header("Referer", "https://www.kugou.com/").send().await;
+        let Ok(resp) = resp else { return (None, format!("{diag}; kugou getdata:net_err")); };
         let status = resp.status().as_u16();
         let body: serde_json::Value = resp.json().await.unwrap_or_default();
         let st = body.get("status").and_then(|v| v.as_i64()).unwrap_or(0);
-        let err = body.get("errcode").and_then(|v| v.as_i64()).unwrap_or(0);
-        let link = ["url", "backup_url"]
-            .iter()
-            .filter_map(|k| body.get(k).and_then(|v| v.as_str()))
-            .find(|s| s.starts_with("http"))
-            .unwrap_or("")
-            .to_string();
+        let err = body.get("err_code").and_then(|v| v.as_i64()).unwrap_or(0);
+        let data = body.get("data").cloned().unwrap_or_default();
+        let link = ["play_url", "play_backup_url"].iter().filter_map(|k| data.get(k).and_then(|v| v.as_str())).find(|s| s.starts_with("http")).unwrap_or("").to_string();
         if st != 1 || link.is_empty() {
-            return (None, format!("{diag}; kugou playInfo:http={status} status={st} err={err} url=null"));
+            return (None, format!("{diag}; kugou getdata:http={status} status={st} err={err} url=null"));
         }
-        let bitrate = body.get("bitRate").and_then(|v| v.as_i64()).unwrap_or(0);
-        let mut size = body.get("fileSize").and_then(|v| v.as_i64()).unwrap_or(0);
-        if size == 0 {
-            size = self.probe_size(&link).await;
-        }
+        let bitrate = data.get("bitrate").and_then(|v| v.as_i64()).unwrap_or(0);
+        let size = self.probe_size(&link).await;
         if size < 512 * 1024 {
-            return (None, format!("{diag}; kugou playInfo:http={status} status=1 placeholder bytes={size}"));
+            return (None, format!("{diag}; kugou getdata:http={status} status=1 placeholder bytes={size}"));
         }
         let qual = kugou_actual_quality(&link, bitrate, size, duration);
-        (
-            Some(Chain { url: link, qual, trial: false, expi: 0, size }),
-            format!("{diag}; kugou playInfo:http={status} status=1 url=ok bytes={size} actual={qual}"),
-        )
+        (Some(Chain { url: link, qual, trial: false, expi: 0, size }),
+            format!("{diag}; kugou getdata:http={status} status=1 url=ok bytes={size} actual={qual}"))
     }
 
 
@@ -756,6 +724,12 @@ impl App {
     }
 
 
+    /// QQ guid 真随机：时间纳秒混哈希，不造假固定身份。
+    fn qq_guid() -> String {
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        format!("{}", (n ^ (n >> 32)) % 9_000_000_000 + 1_000_000_000)
+    }
+
     /// QQ 取链：官方 musicu vkey 形态（公开接口事实，自有实现）。
     /// track_id 是 songmid；匿名 purl 空被拒，带扫码 cookie 后免费歌完整链。
     /// 文件名前缀定档 F000 无损/M800 320k/M500 128k，梯子逐档试、完整首链即停，
@@ -772,9 +746,9 @@ impl App {
             let payload = serde_json::json!({
                 "comm": {"ct": 24, "cv": 0, "uin": uin.clone().unwrap_or_else(|| "0".into())},
                 "req_0": {"module": "vkey.GetVkeyServer", "method": "CgiGetVkey", "param": {
-                    "guid": "1234567890", "songmid": [mid], "filename": [filename],
+                    "guid": Self::qq_guid(), "songmid": [mid], "filename": [filename],
                     "songtype": [0], "uin": uin.clone().unwrap_or_else(|| "0".into()),
-                    "loginflag": 1, "platform": "20"}}
+                    "loginflag": if has_cookie {1} else {0}, "platform": "20"}}
             });
             let mut req = self.http.post("https://u.y.qq.com/cgi-bin/musicu.fcg")
                 .header("User-Agent", UA).header("Referer", "https://y.qq.com/").json(&payload);
